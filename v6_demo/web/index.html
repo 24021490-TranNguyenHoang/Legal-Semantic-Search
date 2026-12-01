@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Tra cứu pháp luật giao thông | Legal Semantic Search</title>
+  <link rel="stylesheet" href="/assets/styles.css">
+  <script src="/assets/app.js" defer></script>
+</head>
+<body>
+  <main class="page">
+    <header class="hero">
+      <p class="product">Legal Semantic Search</p>
+      <h1>Tra cứu pháp luật<br class="wide-break"> giao thông</h1>
+      <p>Bản thử nghiệm theo snapshot 01/01/2025</p>
+    </header>
+
+    <form id="search-form" class="card search-card">
+      <fieldset class="modes">
+        <legend>Chế độ tra cứu</legend>
+        <div class="mode-grid">
+          <label class="mode">
+            <span class="mode-head"><input type="radio" name="mode" value="bm25" checked> BM25 v6</span>
+            <span id="bm25-status" class="status">Chưa nạp</span>
+          </label>
+          <label class="mode">
+            <span class="mode-head"><input type="radio" name="mode" value="dense"> Dense v6</span>
+            <span id="dense-status" class="status">Chưa nạp</span>
+            <span class="mode-hint" id="vector-backend">BGE-M3</span>
+          </label>
+          <label class="mode">
+            <span class="mode-head"><input type="radio" name="mode" value="hybrid"> Hybrid RRF</span>
+            <span id="hybrid-status" class="status">Chưa nạp</span>
+            <span class="mode-hint">BGE-M3 · k = 60</span>
+          </label>
+          <label class="mode">
+            <span class="mode-head"><input type="radio" name="mode" value="hybrid_rerank" disabled> Hybrid + Reranker</span>
+            <span id="hybrid_rerank-status" class="status">Tùy chọn</span>
+            <span class="mode-hint">Top-10</span>
+          </label>
+        </div>
+      </fieldset>
+      <label class="condition-option" for="prefer-conditions">
+        <input type="checkbox" id="prefer-conditions" disabled>
+        Ưu tiên điều kiện áp dụng khi hỏi về khoảng cách
+      </label>
+      <div class="question">
+        <label for="query">Câu hỏi của bạn</label>
+        <textarea id="query" name="query" rows="3" maxlength="1000" placeholder="Ví dụ: Lái xe ô tô vượt đèn đỏ bị xử lý ra sao?"></textarea>
+      </div>
+      <div class="examples" aria-label="Câu hỏi mẫu">
+        <button type="button" class="chip" data-query="Lái xe ô tô vượt đèn đỏ bị xử lý ra sao?">Đèn đỏ ô tô</button>
+        <button type="button" class="chip" data-query="Bao nhiêu tuổi mới được điều khiển xe mô tô?">Tuổi lái mô tô</button>
+        <button type="button" class="chip" data-query="Ở tốc độ đúng 60 km/h cần cách xe trước ít nhất bao nhiêu mét?">Khoảng cách 60 km/h</button>
+      </div>
+      <div class="controls">
+        <label class="limit" for="top-k">Số kết quả
+          <select id="top-k" name="top_k">
+            <option value="10" selected>10</option>
+            <option value="20">20</option>
+          </select>
+        </label>
+        <button type="button" id="preload">Nạp trước chế độ đã chọn</button>
+        <button type="submit" id="search-button" class="primary">Tra cứu</button>
+      </div>
+    </form>
+    <div id="notice" role="status" aria-live="polite" hidden></div>
+    <section id="results" aria-label="Kết quả tra cứu" aria-busy="false"></section>
+    <footer>Thứ hạng phản ánh độ khớp với câu hỏi. Tình trạng pháp lý của nguồn đang chờ rà soát.</footer>
+  </main>
+</body>
+</html>
