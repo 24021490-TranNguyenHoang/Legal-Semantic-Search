@@ -4,14 +4,11 @@
     {
       "label": "Legal Search v6: Chạy demo",
       "type": "process",
-      "command": "${workspaceFolder}/staging/huy-hybrid-v6-qa-001/venv/Scripts/python.exe",
+      "command": "cmd.exe",
       "args": [
-        "-X",
-        "utf8",
-        "-B",
-        "-m",
-        "v6_demo.launch",
-        "--open-browser"
+        "/d",
+        "/c",
+        "Mo_Demo_V6.cmd"
       ],
       "options": {
         "cwd": "${workspaceFolder}",

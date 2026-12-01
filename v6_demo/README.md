@@ -8,6 +8,8 @@ Nhấp đúp **Mo_Demo_V6.cmd** ở gốc repository. Launcher dùng venv Python
 
 Hybrid chạy BGE-M3 đã ghim và hợp nhất theo RRF k=60. Tùy chọn **Ưu tiên điều kiện áp dụng khi hỏi về khoảng cách** tắt mặc định và chỉ dùng với Hybrid RRF. Tùy chọn dựa trên hàng bảng có proof và điều kiện nguồn. Với câu so sánh nhiều tốc độ, giữ thứ tự RRF gốc. Hybrid + Reranker dùng cross-encoder chấm lại 10 ứng viên đầu của RRF. Nếu yêu cầu hơn 10 kết quả, các vị trí sau giữ thứ tự RRF. Ngân sách 10 ứng viên giới hạn tải CPU và vẫn chịu deadline 30 giây.
 
+Trên workspace này, lối mở đầy đủ ưu tiên `.venv-v6-model\Scripts\python.exe`. Venv riêng dùng Torch 2.14.1+cpu và Transformers 5.19.0 đã có trong Python 3.11 của Windows, cùng các gói web và BM25 cài từ wheel cục bộ. Worker model dùng venv của launcher qua cơ chế spawn của Python. Khi thiếu venv riêng, launcher thử venv QA, nơi Windows có thể chặn `torch_python.dll`. Dữ liệu và revision các mô hình vẫn lấy từ các gói đã ghim. Báo cáo và lệnh tái tạo trên workspace này nằm trong `staging/v6-torch-diagnosis-001/REPORT.md`.
+
 Chuẩn bị môi trường một lần theo lockfile khi chưa có venv/cache. Máy này đã có venv và hai snapshot. Launcher mở hằng ngày ở chế độ offline. Có thể đặt `HF_HOME` cho cache BGE-M3 và `VTLS_RERANKER_SNAPSHOT` cho thư mục snapshot 953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e của cross-encoder. Cache chuẩn do Hugging Face quản lý cũng được đọc. Bước tải cache, nếu cần trên máy khác, làm riêng theo hướng dẫn mô hình bên dưới.
 
 `POST /api/search` tính hạn 30 giây từ lúc API nhận yêu cầu. Khi tác vụ đang chạy hết hạn, tiến trình xử lý của chế độ đó bị dừng trước lúc trả HTTP 504. API tạo lại worker khi có yêu cầu mới. Sau timeout, chế độ vừa bị dừng có thể cần nạp lại. BM25 và nhóm chế độ model có tiến trình riêng.
@@ -15,7 +17,7 @@ Chuẩn bị môi trường một lần theo lockfile khi chưa có venv/cache. 
 Lệnh kiểm từ gốc repository. Dùng đúng URL launcher in ra và thư mục kết quả mới.
 
 ```powershell
-$py = '.\staging\huy-hybrid-v6-qa-001\venv\Scripts\python.exe'
+$py = '.\.venv-v6-model\Scripts\python.exe'
 & $py -X utf8 -B -m v6_demo.tests.live_http --base-url http://127.0.0.1:8502 --out staging/v6-live-http-replay
 & $py -X utf8 -B -m v6_demo.tests.check_tc11 --out staging/v6-tc11-replay
 ```

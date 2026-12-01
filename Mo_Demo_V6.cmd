@@ -1,7 +1,8 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-set "PY=%~dp0staging\huy-hybrid-v6-qa-001\venv\Scripts\python.exe"
+set "PY=%~dp0.venv-v6-model\Scripts\python.exe"
+if not exist "%PY%" set "PY=%~dp0staging\huy-hybrid-v6-qa-001\venv\Scripts\python.exe"
 if not exist "%PY%" (
   echo Missing project Python 3.11 venv. See v6_demo\README.md.
   pause
