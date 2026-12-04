@@ -102,7 +102,7 @@ def create_app(service_factory=Service):
         deadline = request.state.started + SEARCH_TIMEOUT_S
         try:
             args = (payload.mode, normalized, payload.top_k)
-            if payload.prefer_conditions and payload.mode == "hybrid":
+            if payload.prefer_conditions and payload.mode in ("hybrid", "hybrid_rerank"):
                 args += (True,)
             result = workers.request(payload.mode, "search", args, deadline)
         except DeadlineExceeded as exc:

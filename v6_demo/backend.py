@@ -13,13 +13,13 @@ from threading import Condition, Lock
 from time import perf_counter
 from zipfile import ZipFile
 
-from . import speed_rank
+from . import condition_rank, speed_rank
 
 
 HERE = Path(__file__).resolve().parent
 PINS = json.loads((HERE / "pins.json").read_bytes())
 MODES = ("bm25", "dense", "hybrid", "hybrid_rerank")
-DEMO_BUILD = "v6-windows-four-modes.1"
+DEMO_BUILD = "v6-windows-four-modes.2"
 RERANK_DEPTH = 10
 RERANK_WEIGHTS_SHA = "d9e3e081faff1eefb84019509b2f5558fd74c1a05a2c7db22f74174fcedb5286"
 HYBRID_ROOT = "v6_hybrid_handoff_v3"
@@ -146,6 +146,7 @@ class Service:
                     "model": PINS["model"], "revision": PINS["revision"], "rrf_k": PINS["rrf_k"],
                     "vector_backend": self.vector_backend, "reranker": PINS["reranker"],
                     "reranker_revision": PINS["reranker_revision"], "reranker_depth": RERANK_DEPTH,
+                    "post_cross_encoder_condition_policy": condition_rank.POLICY,
                     "demo_build": DEMO_BUILD, "profile": "bm25" if self.bm25_only else "full"}
 
     def workspace(self, mode):
@@ -278,10 +279,21 @@ class Service:
             return answer
         candidates = answer["rrf_top_pool"][:RERANK_DEPTH]
         ranked = hybrid.rerank_rrf_candidates(state, resource[3], query, candidates,
-                                               top_k=min(top_k, len(candidates)))
-        results = ranked["results"] + answer["results"][len(candidates):]
-        return {"results": results, "ranking": {"reranked_candidates": len(candidates)},
-                "timings_ms": {**answer["timings_ms"], "rerank_only_ms": ranked["rerank_only_ms"]}}
+                                               top_k=len(candidates) if prefer_conditions else min(top_k, len(candidates)))
+        timings = {**answer["timings_ms"], "rerank_only_ms": ranked["rerank_only_ms"]}
+        ranking = {"reranked_candidates": len(candidates)}
+        if not prefer_conditions:
+            return {"results": ranked["results"] + answer["results"][len(candidates):],
+                    "ranking": ranking, "timings_ms": timings}
+        # Score all ten as usual. The remaining RRF candidates retain their RRF
+        # scores. Conditions can promote a sourced candidate before the display cut.
+        pool = ranked["results"] + answer["rrf_top_pool"][len(candidates):]
+        start = perf_counter()
+        option = condition_rank.rerank(
+            query, pool, lambda rid: adapter.read_loaded(state, rid)["dataset_response"], top_k
+        )
+        return {"results": option["results"], "ranking": {**ranking, **option["condition_policy"]},
+                "timings_ms": {**timings, "condition_check_ms": (perf_counter() - start) * 1000}}
 
     def detail(self, record_id):
         with self.cv:

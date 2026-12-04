@@ -8,11 +8,33 @@ const preload = document.querySelector("#preload");
 const submit = document.querySelector("#search-button");
 const topK = document.querySelector("#top-k");
 const conditions = document.querySelector("#prefer-conditions");
+const conditionLabel = document.querySelector("#condition-label");
 const preferHybrid = new URLSearchParams(location.search).get("mode") !== "bm25";
 let userChoseMode = false;
+let postRerankerConditions = false;
 const labels = {bm25: "BM25 v6", dense: "Dense v6", hybrid: "Hybrid RRF", hybrid_rerank: "Hybrid + Reranker"};
 const phases = {idle: "Chưa nạp", loading: "Đang nạp…", ready: "Sẵn sàng", error: "Lỗi backend", disabled: "Chưa bật"};
 const formatTime = ms => ms < 1000 ? ms.toFixed(1) + " ms" : (ms / 1000).toFixed(2) + " s";
+const conditionStates = {match: "Khớp điều kiện được kiểm", conflict: "Mâu thuẫn điều kiện", unknown: "Chưa đủ thông tin"};
+const conditionReasons = {
+  source_adverse_exception: "Nguồn quy định điều chỉnh khoảng cách trong điều kiện bất lợi đã nêu.",
+  other_vehicle_class: "Căn cứ xử phạt cùng hành vi áp dụng cho loại xe khác.",
+  same_vehicle_and_conduct: "Căn cứ xử phạt nêu đúng loại xe và hành vi.",
+  source_vehicle_exception: "Căn cứ có ngoại lệ cho xe ưu tiên đang làm nhiệm vụ.",
+  speed_outside_sourced_interval: "Tốc độ nằm ngoài khoảng của hàng bảng.",
+  table_conditions_conflict: "Điều kiện được nêu khác điều kiện áp dụng của bảng.",
+  no_unique_speed_in_kmh: "Chưa xác định được một tốc độ duy nhất theo km/h.",
+  speed_and_table_conditions_match: "Khớp khoảng tốc độ và các điều kiện được nêu trong bảng.",
+  speed_matches_conditions_unconfirmed: "Khớp khoảng tốc độ. Chưa đủ tình tiết để xác nhận các điều kiện của bảng.",
+};
+
+function updateConditionOption() {
+  const selected = mode();
+  conditions.disabled = selected !== "hybrid" && (selected !== "hybrid_rerank" || !postRerankerConditions);
+  conditionLabel.textContent = selected === "hybrid"
+    ? "Ưu tiên điều kiện khoảng cách sau RRF"
+    : "Kiểm điều kiện có căn cứ sau Reranker (thử nghiệm)";
+}
 
 function node(tag, text, className) {
   const elem = document.createElement(tag);
@@ -37,6 +59,7 @@ async function call(url, body) {
 
 async function refreshStatus() {
   const data = await call("/api/status");
+  postRerankerConditions = Boolean(data.post_cross_encoder_condition_policy);
   document.querySelector("#vector-backend").textContent =
     "BGE-M3 · " + (data.vector_backend === "qdrant" ? "Qdrant" : "cosine cục bộ");
   for (const [mode, entry] of Object.entries(data.modes)) {
@@ -49,7 +72,7 @@ async function refreshStatus() {
   if (preferHybrid && !userChoseMode && data.modes.hybrid.phase === "ready") {
     form.querySelector('input[name=mode][value=hybrid]').checked = true;
   }
-  conditions.disabled = mode() !== "hybrid";
+  updateConditionOption();
   return Object.values(data.modes).some(entry => entry.phase === "loading" || entry.phase === "idle");
 }
 
@@ -169,6 +192,12 @@ function drawResults(data) {
     const id = hit.record_id;
     card.append(node("p", "Hạng " + hit.rank + " · " + hit.law_id, "result-meta"));
     card.append(node("h3", hit.citation_path));
+    const check = hit.condition_check;
+    if (check && (check.evidence.length || hit.rank === 1)) {
+      const reason = conditionReasons[check.reason] || "Chưa có phép đối chiếu phù hợp cho căn cứ này.";
+      const rankChange = hit.rank_before_conditions !== hit.rank ? " Hạng trước kiểm: " + hit.rank_before_conditions + "." : "";
+      card.append(node("p", conditionStates[check.status] + ". " + reason + rankChange, "result-meta"));
+    }
     const open = node("button", "Đọc căn cứ");
     open.type = "button";
     open.setAttribute("aria-expanded", "false");
@@ -214,7 +243,7 @@ async function run(action) {
     } else {
       results.replaceChildren();
       const data = await call("/api/search", {mode: selected, query: queryBox.value, top_k: Number(topK.value),
-        prefer_conditions: selected === "hybrid" && conditions.checked});
+        prefer_conditions: !conditions.disabled && conditions.checked});
       setNotice("");
       drawResults(data);
     }
@@ -235,7 +264,8 @@ form.addEventListener("submit", event => { event.preventDefault(); run("search")
 form.addEventListener("change", event => {
   if (event.target.name !== "mode") return;
   userChoseMode = true;
-  conditions.disabled = mode() !== "hybrid";
+  conditions.checked = false;
+  updateConditionOption();
 });
 preload.addEventListener("click", () => run("load"));
 performance.mark("demo-form-script-ready");
