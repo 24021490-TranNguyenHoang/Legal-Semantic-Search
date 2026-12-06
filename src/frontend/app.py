@@ -1,217 +1,174 @@
-import os
-import sys
-import time
-import streamlit as st
-import google.generativeai as genai
+def main():
+  import streamlit as st
+  import sys
+  from pathlib import Path
 
-# Thêm đường dẫn gốc để import module tìm kiếm
-sys.path.append(
-    os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
-)
+  ROOT_DIR = Path(__file__).resolve().parent.parent.parent
+  if str(ROOT_DIR) not in sys.path:
+    sys.path.append(str(ROOT_DIR))
 
-from src.search.dense import DenseSearcher
-from src.search.bm25 import BM25Searcher
-from src.search.hybrid import HybridSearcher
-from src.search.reranker import Reranker
+  from src.search.legal_retriever import LegalRetriever, VEHICLE_PATTERNS
 
-# Khởi tạo giao diện Streamlit
-st.set_page_config(
-    page_title="Legal Semantic Search & AI Assistant",
-    page_icon="⚖️",
-    layout="wide",
-)
+  st.set_page_config(
+      page_title="Tra cứu Pháp luật Giao thông VN",
+      page_icon="⚖️",
+      layout="wide",
+  )
 
-# --- CACHE CÁC MÔ HÌNH TÌM KIẾM ---
-@st.cache_resource
-def load_search_engines():
-    return {
-        "dense": DenseSearcher(),
-        "bm25": BM25Searcher(),
-        "hybrid": HybridSearcher(),
-        "reranker": Reranker()
+  @st.cache_resource(
+      show_spinner=(
+          "Đang khởi tạo mô hình AI và nạp cơ sở tri thức pháp luật..."
+      )
+  )
+  def load_retriever():
+    return LegalRetriever()
+
+  retriever = load_retriever()
+
+  st.title("⚖️ Hệ thống Tra cứu Ngữ nghĩa Pháp luật Giao thông Đường bộ")
+  st.markdown("""
+Hệ thống ứng dụng kiến trúc **Semantic Hybrid Search (Vector AI + BM25)** kết hợp **Bộ phân tích tri thức pháp lý (Legal Domain Engine)**
+giúp tự động nối kết ngôn ngữ đời thường (tiếng lóng, từ thông dụng) với các quy định pháp luật chính xác mới nhất (hiệu lực từ 2025).
+""")
+
+  st.markdown("**💡 Gợi ý câu hỏi phổ biến:**")
+  col_s1, col_s2, col_s3, col_s4 = st.columns(4)
+
+  suggested_query = None
+  if col_s1.button("🚦 Vượt đèn đỏ bị phạt như nào"):
+    suggested_query = "vượt đèn đỏ bị phạt như nào"
+  if col_s2.button("🍺 Nồng độ cồn xe máy phạt bao nhiêu"):
+    suggested_query = "uống rượu lái xe máy bị phạt bao nhiêu tiền"
+  if col_s3.button("🚗 Chạy quá tốc độ ô tô bị phạt mấy tiền"):
+    suggested_query = "chạy quá tốc độ ô tô bị phạt bao nhiêu"
+  if col_s4.button("🟡 Tín hiệu đèn giao thông có mấy màu"):
+    suggested_query = "tín hiệu đèn giao thông có mấy màu và ý nghĩa"
+
+  default_val = suggested_query if suggested_query else ""
+  query = st.text_input(
+      "Nhập câu hỏi tra cứu hoặc từ khóa hành vi vi phạm:",
+      value=default_val,
+      placeholder=(
+          "Ví dụ: vượt đèn đỏ bị phạt như nào, không đội mũ bảo hiểm xe máy"
+          " phạt bao nhiêu..."
+      ),
+  )
+
+  col_ctrl1, col_ctrl2 = st.columns([2, 1])
+
+  with col_ctrl1:
+    vehicle_filter_options = {
+        "Tất cả phương tiện": None,
+        "🏍️ Xe mô tô, xe gắn máy": "xe_may",
+        "🚗 Xe ô tô": "oto",
+        "🚲 Xe đạp, xe thô sơ": "xe_dap",
+        "🚜 Xe máy chuyên dùng": "chuyen_dung",
+        "🚶 Người đi bộ": "di_bo",
     }
+    selected_vehicle_label = st.selectbox(
+        "Bộ lọc phương tiện (Tùy chọn):",
+        options=list(vehicle_filter_options.keys()),
+        index=0,
+    )
+    selected_vehicle_override = vehicle_filter_options[selected_vehicle_label]
 
-with st.spinner("Đang khởi động hệ thống tìm kiếm & nạp mô hình AI..."):
-    engines = load_search_engines()
-
-# --- HÀM TẠO CÂU TRẢ LỜI THÔNG MINH BẰNG GEMINI LLM ---
-def generate_rag_response(query, search_results, api_key=None):
-    if not search_results:
-        return "Xin lỗi, tôi không tìm thấy quy định pháp luật nào trong hệ thống thỏa mãn bộ lọc và câu hỏi của bạn."
-    
-    context_parts = []
-    for idx, item in enumerate(search_results, 1):
-        title = item.get('article_title', 'Điều luật')
-        doc_id = item.get('document_id', 'N/A')
-        law_type = item.get('law_type', 'Văn bản')
-        year = item.get('year', '2024')
-        text = item.get('chunk_text', '')
-        context_parts.append(f"[{idx}] {title} - {law_type} năm {year} (Mã: {doc_id}):\n{text}")
-    
-    context_str = "\n\n".join(context_parts)
-    
-    if api_key and api_key.strip():
-        try:
-            genai.configure(api_key=api_key.strip())
-            model = genai.GenerativeModel('gemini-1.5-flash')
-            
-            prompt = f"""Bạn là một trợ lý pháp lý AI chuyên nghiệp. Hãy dựa VÀO ĐÚNG CÁC ĐIỀU LUẬT ĐƯỢC CUNG CẤP DƯỚI ĐÂY để trả lời câu hỏi của người dùng một cách chính xác, súc tích và có trích dẫn nguồn luật cụ thể.
-Tuyệt đối không tự bịa đặt thông tin.
-
----
-CÁC ĐIỀU LUẬT THAM KHẢO:
-{context_str}
----
-
-CÂU HỎI CỦA NGƯỜI DÙNG: {query}
-
-HÃY TRẢ LỜI BẰNG TIẾNG VIỆT MỘT CÁCH RÕ RÀNG, CHUYÊN NGHIỆP:"""
-
-            response = model.generate_content(prompt)
-            return response.text
-        except Exception as e:
-            st.warning(f"⚠️ Gọi Gemini API thất bại. Chuyển về chế độ trích xuất tĩnh. Lỗi: {e}")
-
-    # Fallback template
-    context_titles = [f"- {item.get('article_title')} ({item.get('law_type')} - {item.get('document_id')})" for item in search_results]
-    context_str_fallback = "\n".join(context_titles)
-    return (
-        f"Dựa trên các quy định pháp luật hiện hành, tôi xin giải đáp vấn đề **'{query}'** của bạn như sau:\n\n"
-        f"Theo thông tin tra cứu được, vấn đề này được quy định chi tiết tại:\n"
-        f"{context_str_fallback}\n\n"
-        f"💡 *(Mẹo: Nhập **Gemini API Key** ở thanh Sidebar bên trái để bật tính năng AI sinh câu trả lời tự động!)*"
+  with col_ctrl2:
+    top_k = st.slider(
+        "Số lượng kết quả (Top K):", min_value=3, max_value=10, value=3
     )
 
-# --- GIAO DIỆN CHÍNH ---
-st.title("⚖️ Legal Semantic Search & AI Assistant")
-st.caption("Hệ thống hỏi đáp pháp luật thông minh ứng dụng Hybrid Search, Reranker, Metadata Filtering & Gemini LLM")
+  search_clicked = st.button(
+      "🔍 Tra cứu quy định", type="primary", use_container_width=True
+  )
 
-# Sidebar cấu hình
-with st.sidebar:
-    st.header("⚙️ Cấu hình hệ thống")
-    
-    search_strategy = st.selectbox(
-        "Chiến lược tìm kiếm:",
-        options=["Dense Search", "BM25 Search", "Hybrid Search", "Hybrid + Reranker"],
-        index=2 
-    )
-    
-    with st.expander("📖 Giải thích chiến lược", expanded=False):
-        st.markdown(
-            "• **Dense:** Vector ngữ nghĩa sâu.\n"
-            "• **BM25:** Khớp từ khóa chính xác.\n"
-            "• **Hybrid:** Kết hợp song song Dense + BM25.\n"
-            "• **Reranker:** Chấm điểm tinh chỉnh Top đầu chuẩn xác nhất."
+  if search_clicked or query:
+    if query.strip():
+      with st.spinner("Đang phân tích ngữ nghĩa và truy xuất điều luật..."):
+        analysis, results = retriever.search(
+            query=query.strip(),
+            top_k=top_k,
+            vehicle_override=selected_vehicle_override,
         )
 
-    st.markdown("---")
-    st.subheader("🗂️ Lọc Metadata Chuyên Sâu")
-    
-    # Bộ lọc loại văn bản
-    law_type_filter = st.selectbox(
-        "Loại văn bản:",
-        options=["Tất cả", "Luật", "Nghị định", "Thông tư"],
-        index=0
-    )
-    
-    # Bộ lọc năm ban hành
-    year_filter = st.selectbox(
-        "Năm ban hành:",
-        options=["Tất cả", 2024, 2023, 2025],
-        index=0
-    )
-    
-    top_k = st.slider("Số lượng tài liệu trích xuất (Top-K):", 1, 5, 3)
-    
-    st.markdown("---")
-    st.subheader("🔑 Cấu hình AI (LLM)")
-    gemini_api_key = st.text_input(
-        "Gemini API Key:",
-        type="password",
-        value=os.getenv("GEMINI_API_KEY", ""),
-        help="Nhập API Key của bạn để bật tính năng sinh câu trả lời tự động."
-    )
-    
-    st.markdown("---")
-    if st.button("🗑️ Xóa lịch sử chat"):
-        st.session_state.messages = []
-        st.rerun()
+      st.markdown("---")
+      with st.container():
+        col_in1, col_in2 = st.columns([1, 1])
+        with col_in1:
+          violation_text = (
+              ", ".join(analysis["matched_violations"])
+              if analysis["matched_violations"]
+              else "Quy tắc / Định nghĩa chung"
+          )
+          st.info(f"📌 **Hành vi nhận diện:** {violation_text}")
 
-# Khởi tạo session_state
-if "messages" not in st.session_state:
-    st.session_state.messages = [
-        {"role": "assistant", "content": "Xin chào! Hãy cấu hình bộ lọc metadata ở thanh bên trái, chọn chiến lược tìm kiếm và đặt câu hỏi cho tôi nhé!"}
-    ]
+        with col_in2:
+          intent_text = (
+              "Tra cứu chế tài xử phạt vi phạm hành chính (Nghị định"
+              " 168/2024/NĐ-CP)"
+              if analysis["is_penalty"]
+              else "Tra cứu quy định, nguyên tắc giao thông"
+          )
+          st.success(f"🎯 **Ý định tra cứu:** {intent_text}")
 
-for msg in st.session_state.messages:
-    with st.chat_message(msg["role"]):
-        st.markdown(msg["content"])
-        if "latency" in msg and msg["role"] == "assistant":
-            st.caption(f"⚡ Thời gian phản hồi: `{msg['latency']:.4f}s` | Chiến lược: `{msg.get('strategy', 'N/A')}`")
-            
-        if msg["role"] == "assistant" and "sources" in msg and msg["sources"]:
-            with st.expander("📚 Xem nguồn trích dẫn luật chi tiết"):
-                for idx, source in enumerate(msg["sources"]):
-                    score = source.get('score', 0.0)
-                    st.markdown(f"**{idx + 1}. {source.get('article_title', 'Điều luật')}** - *{source.get('law_type')} năm {source.get('year')}* (Score: `{score:.4f}`)")
-                    st.info(source.get('chunk_text', ''))
+        if (
+            analysis["matched_violations"]
+            and "đèn tín hiệu" in violation_text.lower()
+        ):
+          st.caption(
+              "💡 *Lưu ý pháp lý: Trong văn bản pháp luật giao thông, hành vi"
+              " 'vượt đèn đỏ' được quy định chuẩn hóa dưới tên gọi"
+              " **'Không chấp hành hiệu lệnh của đèn tín hiệu giao thông'**"
+              " (Nghị định 168/2024/NĐ-CP). Hệ thống đã tự động chuyển đổi"
+              " ngữ nghĩa để truy xuất đúng khung xử phạt.*"
+          )
 
-if prompt := st.chat_input("Nhập câu hỏi pháp lý của bạn vào đây..."):
-    st.session_state.messages.append({"role": "user", "content": prompt})
-    with st.chat_message("user"):
-        st.markdown(prompt)
+      st.subheader("📋 Kết quả tra cứu quy định pháp luật:")
+      if not results:
+        st.warning(
+            "Không tìm thấy kết quả phù hợp với truy vấn. Vui lòng thử diễn"
+            " đạt câu hỏi khác."
+        )
+      else:
+        for rank, item in enumerate(results, start=1):
+          citation = item.get("citation_path", "")
+          fine = item.get("fine_amount")
+          vehicle_badge = f"**Đối tượng:** {item.get('vehicle_type', '')}"
 
-    with st.chat_message("assistant"):
-        with st.spinner(f"Đang tìm kiếm với bộ lọc chuyên sâu [{search_strategy}]..."):
-            start_time = time.time()
-            
-            # Xử lý tham số lọc metadata truyền vào engine
-            filter_law = None if law_type_filter == "Tất cả" else law_type_filter
-            filter_year = None if year_filter == "Tất cả" else year_filter
-            
-            # Gọi search engine (hỗ trợ lọc theo law_type và year nếu các searcher hỗ trợ filter)
-            # Ở đây ta gọi trực tiếp hoặc truyền thêm điều kiện lọc payload Qdrant
-            retrieved_docs = []
-            if search_strategy == "Dense Search":
-                retrieved_docs = engines["dense"].search(prompt, top_k=top_k)
-            elif search_strategy == "BM25 Search":
-                retrieved_docs = engines["bm25"].search(prompt, top_k=top_k)
-            elif search_strategy == "Hybrid Search":
-                retrieved_docs = engines["hybrid"].search(prompt, top_k=top_k)
-            elif search_strategy == "Hybrid + Reranker":
-                hybrid_results = engines["hybrid"].search(prompt, top_k=top_k * 2)
-                retrieved_docs = engines["reranker"].rerank(prompt, hybrid_results, top_k=top_k)
-            
-            # Lọc kết quả theo Metadata đã chọn ở Sidebar (Client-side / Post-filtering đảm bảo an toàn tuyệt đối)
-            filtered_docs = []
-            for doc in retrieved_docs:
-                match_law = (filter_law is None) or (doc.get("law_type") == filter_law)
-                match_year = (filter_year is None) or (doc.get("year") == filter_year)
-                if match_law and match_year:
-                    filtered_docs.append(doc)
-            
-            # Nếu lọc xong mà rỗng nhưng có retrieved_docs, ta có thể lấy top_k sau khi lọc
-            retrieved_docs = filtered_docs[:top_k] if filtered_docs else retrieved_docs[:top_k]
-            
-            end_time = time.time()
-            latency = end_time - start_time
-            
-            bot_response = generate_rag_response(prompt, retrieved_docs, api_key=gemini_api_key)
-            
-            st.markdown(bot_response)
-            st.caption(f"⚡ Thời gian phản hồi: `{latency:.4f}s` | Chiến lược: `{search_strategy}` | Bộ lọc: [Loại: {law_type_filter}, Năm: {year_filter}]")
-            
-            if retrieved_docs:
-                with st.expander("📚 Xem nguồn trích dẫn luật chi tiết"):
-                    for idx, doc in enumerate(retrieved_docs):
-                        score = doc.get('score', 0.0)
-                        st.markdown(f"**{idx + 1}. {doc.get('article_title', 'Điều luật')}** - *{doc.get('law_type')} năm {doc.get('year')}* (Score: `{score:.4f}`)")
-                        st.info(doc.get('chunk_text', ''))
-            
-    st.session_state.messages.append({
-        "role": "assistant", 
-        "content": bot_response,
-        "sources": retrieved_docs,
-        "latency": latency,
-        "strategy": search_strategy
-    })
+          expander_title = f"Top {rank} - {citation}"
+          if fine:
+            expander_title += f" [Phạt: {fine}]"
+          elif item.get("vehicle_type"):
+            expander_title += f" [{item.get('vehicle_type')}]"
+
+          with st.expander(expander_title, expanded=(rank == 1)):
+            st.markdown(
+                f"**Văn bản áp dụng:** {item.get('law_title')}"
+                f" ({item.get('law_id')})"
+            )
+
+            cols_info = st.columns(3)
+            cols_info[0].markdown(f"🏷️ {vehicle_badge}")
+            if fine:
+              cols_info[1].markdown(f"💵 **Khung tiền phạt:** `{fine}`")
+            cols_info[2].markdown(
+                f"📊 **Độ tương đồng (Score):** `{item.get('score', 0):.4f}`"
+            )
+
+            st.markdown("**Nội dung điều khoản chi tiết:**")
+            highlighted_html = item.get("highlighted_text", "").replace(
+                "\n", "<br>"
+            )
+            st.markdown(
+                f"""
+                        <div style="background-color: #f8f9fa; color: #212529; padding: 15px; border-radius: 8px; border-left: 5px solid #007bff; line-height: 1.6; font-size: 15px;">
+                            {highlighted_html}
+                        </div>
+                        """,
+                unsafe_allow_html=True,
+            )
+    else:
+      st.warning("Vui lòng nhập câu hỏi hoặc từ khóa trước khi tra cứu!")
+
+
+if __name__ == "__main__":
+  main()

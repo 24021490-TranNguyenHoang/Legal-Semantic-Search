@@ -1,50 +1,77 @@
-import os
-import sys
-from sentence_transformers import SentenceTransformer
+import json
 
-# Thêm đường dẫn gốc để import các module khác trong project
-sys.path.append(
-    os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
+from src.config import CHUNKS_FILE, EMBEDDING_MODEL_NAME, EMBEDDING_MAX_LENGTH
+from src.pipeline_cli import (
+    pipeline_parser,
+    run_cli,
+    read_records,
+    search_text,
+    staging_path,
+    staged_run,
+    validate_records,
+    check_message,
 )
 
-from src.database.qdrant_client import LegalQdrantManager
-from src.ingestion.chunker import create_chunks_from_articles
-from src.ingestion.parser import parse_legal_text
 
+def mean_pooling(model_output, attention_mask):
+  import torch
 
-def process_and_store_pipeline():
-  # 1. Đường dẫn file luật mẫu (đảm bảo file này đã tồn tại ở bước 1)
-  sample_file = "data/processed/cleaned/35.2024.QH15_cleaned.txt"
-
-  if not os.path.exists(sample_file):
-    print(f"Không tìm thấy file: {sample_file}")
-    print("Hãy chắc chắn bạn đã tạo file dữ liệu mẫu ở Bước 1 nhé.")
-    return
-
-  print("-> [1/4] Đang tiến hành parse văn bản luật...")
-  articles = parse_legal_text(sample_file)
-
-  print("-> [2/4] Đang tạo chunks và gán metadata...")
-  chunks = create_chunks_from_articles(
-      articles, document_id="35.2024.QH15", document_name="Luật Đường bộ 2024"
+  token_embeddings = model_output[0]
+  input_mask_expanded = (
+      attention_mask.unsqueeze(-1).expand(token_embeddings.size()).float()
   )
+  sum_embeddings = torch.sum(token_embeddings * input_mask_expanded, 1)
+  sum_mask = torch.clamp(input_mask_expanded.sum(1), min=1e-9)
+  return sum_embeddings / sum_mask
 
-  print("-> [3/4] Đang tải mô hình embedding (all-MiniLM-L6-v2)...")
-  # Mô hình này tạo ra vector 384 chiều, phù hợp với cấu hình Qdrant
-  model = SentenceTransformer("all-MiniLM-L6-v2")
 
-  # Lấy danh sách nội dung text từ các chunk để đem đi mã hóa thành vector
-  texts_to_embed = [chunk["chunk_text"] for chunk in chunks]
+def embed_and_save(input_path, run_dir, *, check_only=False):
+  staging_path(run_dir)
+  items = read_records(input_path)
+  if check_only:
+    check_message(len(items))
+    return
+  with staged_run(run_dir, "embedder", input_path) as (run, report):
+    import torch
+    from transformers import AutoTokenizer, AutoModel
 
-  print("Đang chuyển đổi văn bản thành vector embedding...")
-  vectors = model.encode(texts_to_embed).tolist()
+    tokenizer = AutoTokenizer.from_pretrained(EMBEDDING_MODEL_NAME)
+    model = AutoModel.from_pretrained(EMBEDDING_MODEL_NAME)
+    pending = run / "corpus_embedded.jsonl.partial"
+    with pending.open("x", encoding="utf-8", newline="\n") as output:
+      for item in items:
+        encoded = tokenizer(
+            search_text(item),
+            padding=True,
+            truncation=True,
+            max_length=EMBEDDING_MAX_LENGTH,
+            return_tensors="pt",
+        )
+        with torch.no_grad():
+          model_output = model(**encoded)
+        result = dict(
+            item,
+            vector=mean_pooling(model_output, encoded["attention_mask"])[
+                0
+            ].tolist(),
+        )
+        validate_records([result], vectors=True)
+        output.write(json.dumps(result, ensure_ascii=False) + "\n")
+    pending.rename(run / "corpus_embedded.jsonl")
+    report["record_count"] = len(items)
+    print(f"OK: embeddings -> {run}")
 
-  print("-> [4/4] Đang kết nối và lưu trữ dữ liệu lên Qdrant...")
-  qdrant_manager = LegalQdrantManager()
-  qdrant_manager.upsert_chunks(chunks, vectors)
 
-  print("🎉 Hoàn tất toàn bộ pipeline nạp dữ liệu lên Vector DB thành công!")
+def main(argv=None):
+  def action(args):
+    embed_and_save(args.input_path, args.run_dir, check_only=args.check_only)
+
+  return run_cli(
+      pipeline_parser("Build prototype embeddings into staging", CHUNKS_FILE),
+      action,
+      argv,
+  )
 
 
 if __name__ == "__main__":
-  process_and_store_pipeline()
+  raise SystemExit(main())
