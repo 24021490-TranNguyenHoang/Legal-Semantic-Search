@@ -6,10 +6,13 @@ from typing import List, Dict, Any, Tuple, Optional
 from src.config import (QDRANT_PATH, COLLECTION_NAME, CHUNKS_FILE,
                         EMBEDDING_MODEL_NAME, EMBEDDING_MAX_LENGTH)
 from src.pipeline_cli import read_records, require_qdrant
+from src.search.subset_bm25_v6_retriever import SubsetBM25V6Retriever
+
 
 def simple_tokenize(text: str) -> List[str]:
     """Tách từ đơn giản bằng regex chuẩn hóa."""
     return re.findall(r"\w+", text.lower())
+
 
 def mean_pooling(model_output, attention_mask):
     """Mean pooling cho embedding Bi-Encoder."""
@@ -19,6 +22,7 @@ def mean_pooling(model_output, attention_mask):
     sum_embeddings = torch.sum(token_embeddings * input_mask_expanded, 1)
     sum_mask = torch.clamp(input_mask_expanded.sum(1), min=1e-9)
     return sum_embeddings / sum_mask
+
 
 # Từ điển tri thức giao thông: Ánh xạ tiếng lóng / từ đời thường -> Thuật ngữ pháp lý chuẩn
 TRAFFIC_KNOWLEDGE_BASE = [
@@ -125,8 +129,14 @@ VEHICLE_PATTERNS = {
     }
 }
 
+
 class LegalRetriever:
-    def __init__(self, chunks_file=CHUNKS_FILE, qdrant_path=QDRANT_PATH):
+    def __init__(
+        self,
+        chunks_file=CHUNKS_FILE,
+        qdrant_path=QDRANT_PATH,
+        bm25_v6_retriever: Optional[SubsetBM25V6Retriever] = None,
+    ):
         # Validate local inputs before loading models or opening the database.
         self.chunks = read_records(chunks_file)
         require_qdrant(qdrant_path, COLLECTION_NAME)
@@ -136,10 +146,11 @@ class LegalRetriever:
         self.tokenizer = AutoTokenizer.from_pretrained(EMBEDDING_MODEL_NAME)
         self.model = AutoModel.from_pretrained(EMBEDDING_MODEL_NAME)
         self.model.eval()
-        
+
         tokenized_corpus = [simple_tokenize(c.get("enriched_text") or c.get("text", "")) for c in self.chunks]
         self.bm25 = BM25Okapi(tokenized_corpus) if tokenized_corpus else None
         self.client = QdrantClient(path=str(qdrant_path))
+        self.bm25_v6 = bm25_v6_retriever
 
     def analyze_query(self, query: str) -> Dict[str, Any]:
         """Phân tích ý định người dùng và ngữ cảnh pháp lý."""
@@ -147,7 +158,7 @@ class LegalRetriever:
         matched_violations = []
         exact_phrases = []
         expanded_terms = []
-        
+
         # 1. Phát hiện hành vi vi phạm
         for item in TRAFFIC_KNOWLEDGE_BASE:
             for p in item["patterns"]:
@@ -156,12 +167,12 @@ class LegalRetriever:
                     exact_phrases.extend(item["exact_phrases"])
                     expanded_terms.extend(item["expanded_terms"])
                     break
-                    
+
         # 2. Phát hiện ý định xử phạt
         is_penalty = any(re.search(p, q_low) for p in PENALTY_INDICATORS)
         if is_penalty:
             expanded_terms.extend(["xử phạt", "phạt tiền", "trừ điểm", "giấy phép lái xe"])
-            
+
         # 3. Phát hiện phương tiện
         detected_vehicle = None
         vehicle_label = None
@@ -171,12 +182,12 @@ class LegalRetriever:
                 vehicle_label = v_info["label"]
                 expanded_terms.extend(v_info["terms"])
                 break
-                
+
         # 4. Tạo câu truy vấn mở rộng
         expanded_query = query
         if expanded_terms:
             expanded_query = f"{query} {' '.join(expanded_terms)}"
-            
+
         return {
             "original_query": query,
             "expanded_query": expanded_query,
@@ -200,7 +211,6 @@ class LegalRetriever:
     @staticmethod
     def extract_fine_amount(text: str) -> Optional[str]:
         """Trích xuất khoảng mức phạt tiền từ nội dung điều khoản."""
-        # Tìm regex dạng: Phạt tiền từ X đồng đến Y đồng
         m = re.search(r'Phạt (?:tiền|liền)\s+từ\s+([\d\.]+)\s*đồng\s+đến\s+([\d\.]+)\s*đồng', text, re.IGNORECASE)
         if m:
             return f"{m.group(1)}đ - {m.group(2)}đ"
@@ -214,13 +224,32 @@ class LegalRetriever:
         """Đánh dấu (highlight) điểm vi phạm cụ thể trong điều luật."""
         if not exact_phrases:
             return text
-            
-        # Tìm xem câu hoặc điểm nào trong text chứa phrase
+
         highlighted = text
         for p in exact_phrases:
             pattern = re.compile(re.escape(p), re.IGNORECASE)
             highlighted = pattern.sub(f"<mark style='background-color: #ffeb3b; padding: 2px 4px; border-radius: 3px;'>{p}</mark>", highlighted)
         return highlighted
+
+    def search_bm25_v6(
+        self,
+        query: str,
+        top_k: int = 3,
+        vehicle_override: Optional[str] = None,
+    ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+        """Tra cứu qua gói BM25 v6 đã niêm phong và chuẩn hóa kết quả."""
+        if self.bm25_v6 is None:
+            self.bm25_v6 = SubsetBM25V6Retriever()
+
+        analysis = self.analyze_query(query)
+        if vehicle_override:
+            analysis["vehicle_key"] = vehicle_override
+            v_info = VEHICLE_PATTERNS.get(vehicle_override)
+            if v_info:
+                analysis["vehicle_label"] = v_info["label"]
+
+        results = self.bm25_v6.search(query=query, top_k=top_k, analysis=analysis)
+        return analysis, results
 
     def search(self, query: str, top_k: int = 3, vehicle_override: Optional[str] = None) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
         """
@@ -230,9 +259,9 @@ class LegalRetriever:
         expanded_q = analysis["expanded_query"]
         is_penalty = analysis["is_penalty"]
         exact_phrases = analysis["exact_phrases"]
-        
+
         target_vehicle = vehicle_override if vehicle_override else analysis["vehicle_key"]
-        
+
         # 1. Dense Retrieval (Qdrant)
         query_vector = self.encode_query(expanded_q)
         dense_response = self.client.query_points(
@@ -241,45 +270,42 @@ class LegalRetriever:
             limit=50
         )
         dense_ids = [hit.id for hit in dense_response.points]
-        
+
         # 2. Sparse Retrieval (BM25)
         tokenized_query = simple_tokenize(expanded_q)
         bm25_scores = self.bm25.get_scores(tokenized_query) if self.bm25 else []
         sparse_ids = sorted(range(len(bm25_scores)), key=lambda i: bm25_scores[i], reverse=True)[:50] if len(bm25_scores) > 0 else []
-        
+
         # 3. Reciprocal Rank Fusion (RRF)
         rrf_scores = {}
         for rank, doc_id in enumerate(dense_ids, start=1):
             rrf_scores[doc_id] = rrf_scores.get(doc_id, 0.0) + 1.0 / (60 + rank)
         for rank, doc_id in enumerate(sparse_ids, start=1):
             rrf_scores[doc_id] = rrf_scores.get(doc_id, 0.0) + 1.0 / (60 + rank)
-            
+
         # 4. Legal Domain-Specific Rescoring
         rescored = []
         for doc_id, rrf_score in rrf_scores.items():
             item = self.chunks[doc_id]
             text_content = (item.get("citation_path", "") + " " + item.get("original_text", "")).lower()
             score = rrf_score
-            
+
             # --- Tiêu chí 1: Khớp chính xác hành vi vi phạm vi mô (Exact Phrase) ---
             exact_match = any(p.lower() in text_content for p in exact_phrases) if exact_phrases else False
             if exact_match:
                 score *= 3.0
-                
+
             # --- Tiêu chí 2: Khớp ý định tra cứu Mức phạt (Penalty) ---
             if is_penalty:
                 is_sanction_chunk = "xử phạt" in text_content or "phạt tiền" in text_content or "168/2024" in item.get("law_id", "")
                 if is_sanction_chunk:
                     score *= 1.5
                 else:
-                    # Giảm mạnh các điều khoản thuần quy tắc khi người dùng hỏi mức phạt
                     score *= 0.1
             else:
-                # Nếu không phải hỏi phạt (VD: hỏi đèn đỏ là gì, xe ưu tiên gồm xe gì)
-                # Ưu tiên các điều khoản Luật trật tự ATGT (36/2024) và Luật Đường bộ (35/2024)
                 if "36/2024" in item.get("law_id", "") or "35/2024" in item.get("law_id", ""):
                     score *= 1.4
-                    
+
             # --- Tiêu chí 3: Bộ lọc / Ưu tiên phương tiện ---
             if target_vehicle:
                 v_info = VEHICLE_PATTERNS.get(target_vehicle)
@@ -292,15 +318,13 @@ class LegalRetriever:
                     else:
                         score *= 0.2
             else:
-                # Nếu người dùng không chỉ định phương tiện, nhưng có khớp vi phạm chính xác:
-                # Ưu tiên các phương tiện phổ biến nhất: Xe máy (Điều 7) và Ô tô (Điều 6)
                 if exact_match and ("điều 7" in text_content or "điều 6" in text_content):
                     score *= 1.5
-                    
+
             rescored.append((doc_id, score, exact_match))
-            
+
         rescored.sort(key=lambda x: x[1], reverse=True)
-        
+
         # Chuẩn bị danh sách kết quả trả về
         results = []
         for doc_id, final_score, is_exact in rescored[:top_k]:
@@ -308,8 +332,7 @@ class LegalRetriever:
             item["score"] = final_score
             item["exact_match"] = is_exact
             item["fine_amount"] = self.extract_fine_amount(item.get("original_text", ""))
-            
-            # Gợi ý loại phương tiện của điều luật
+
             art_id = item.get("article_id", "")
             if "Điều 6" in art_id:
                 item["vehicle_type"] = "🚗 Xe ô tô"
@@ -323,11 +346,11 @@ class LegalRetriever:
                 item["vehicle_type"] = "🚶 Người đi bộ"
             else:
                 item["vehicle_type"] = "⚖️ Quy định chung"
-                
+
             item["highlighted_text"] = self.highlight_exact_violation(
                 item.get("original_text", ""),
                 exact_phrases
             )
             results.append(item)
-            
+
         return analysis, results

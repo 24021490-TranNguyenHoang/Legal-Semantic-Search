@@ -1,4 +1,5 @@
-import json
+from collections import Counter
+import hashlib
 import os
 import re
 
@@ -38,7 +39,59 @@ def determine_doc_info(filename: str):
     )
 
 
-def parse_and_chunk(file_path: str):
+def _slug_token(value: str) -> str:
+  cleaned = re.sub(r"[^0-9A-Za-zÀ-ỹ]+", "_", value.strip()).strip("_").lower()
+  return cleaned
+
+
+def assign_unique_chunk_ids(chunks, seen_counts=None):
+  """
+  Chống trùng chunk_id một cách deterministic (tái lập được qua các lần chạy).
+  - Lần xuất hiện đầu tiên giữ nguyên chunk_id gốc.
+  - Nếu trùng chunk_id, gắn thêm ngữ cảnh chương/mục (nếu chưa có) + hậu tố _dupXX_<hash>.
+  """
+  if seen_counts is None:
+    seen_counts = Counter()
+
+  for idx, chunk in enumerate(chunks):
+    base_id = (chunk.get("chunk_id") or f"chunk_{idx:04d}").strip()
+    seen_counts[base_id] += 1
+    count = seen_counts[base_id]
+
+    if count == 1:
+      chunk["chunk_id"] = base_id
+      continue
+
+    text_basis = (
+        chunk.get("enriched_text")
+        or chunk.get("original_text")
+        or chunk.get("chunk_text")
+        or f"{base_id}_{idx}"
+    )
+    content_hash = hashlib.md5(text_basis.encode("utf-8")).hexdigest()[:6]
+
+    chap_slug = _slug_token(
+        (chunk.get("chapter") or "").splitlines()[0]
+        if chunk.get("chapter")
+        else ""
+    )
+    extra_chap = (
+        f"_{chap_slug}" if chap_slug and chap_slug not in base_id else ""
+    )
+
+    candidate_id = f"{base_id}{extra_chap}_dup{count:02d}_{content_hash}"
+    while candidate_id in seen_counts:
+      seen_counts[base_id] += 1
+      count = seen_counts[base_id]
+      candidate_id = f"{base_id}{extra_chap}_dup{count:02d}_{content_hash}_{idx}"
+
+    seen_counts[candidate_id] += 1
+    chunk["chunk_id"] = candidate_id
+
+  return chunks
+
+
+def parse_and_chunk(file_path: str, seen_counts=None):
   filename = os.path.basename(file_path)
   law_id, law_title, effective_date = determine_doc_info(filename)
 
@@ -191,7 +244,7 @@ def parse_and_chunk(file_path: str):
 
     i += 1
 
-  return chunks
+  return assign_unique_chunk_ids(chunks, seen_counts=seen_counts)
 
 
 def create_chunks_from_articles(
@@ -214,7 +267,7 @@ def create_chunks_from_articles(
         "chunk_text": f"{article_title}\n{content}",
         "metadata": {"source": document_id, "type": "article"},
     })
-  return chunks
+  return assign_unique_chunk_ids(chunks)
 
 
 def main(argv=None):
@@ -234,8 +287,9 @@ def main(argv=None):
     staging_path(args.run_dir)
     files = input_files(args.input_path, (".txt",))
     chunks = []
+    seen_counts = Counter()
     for path in files:
-      parsed = parse_and_chunk(str(path))
+      parsed = parse_and_chunk(str(path), seen_counts=seen_counts)
       if not parsed:
         raise ValueError(f"Parser produced no chunks: {path}")
       chunks.extend(parsed)

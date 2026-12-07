@@ -5,6 +5,7 @@ from io import BytesIO
 import json
 import logging
 from pathlib import Path
+import shutil
 import sys
 from tempfile import TemporaryDirectory
 from threading import RLock
@@ -26,20 +27,24 @@ def verified_zip(path, expected):
     if path is None or not path.is_file():
         raise BundleError("Thiếu ZIP BM25 v2. Hãy đặt VTLS_BM25_ZIP theo Quickstart.")
     content = path.read_bytes()
-    if digest(content) != expected["zip_sha256"]:
+    actual_sha = digest(content)
+    if actual_sha != expected["zip_sha256"]:
         raise BundleError("SHA-256 của ZIP không khớp gói BM25 v2 đã ghim.")
     sidecar = path.with_suffix(path.suffix + ".sha256")
     if not sidecar.is_file():
         raise BundleError("Thiếu tệp .sha256 đi kèm ZIP BM25 v2.")
-    if sidecar.read_text(encoding="ascii").split() != [expected["zip_sha256"], expected["zip_name"]]:
+    parts = sidecar.read_text(encoding="ascii").strip().split(None, 1)
+    if len(parts) != 2 or parts[0] != expected["zip_sha256"] or parts[1].strip() != expected["zip_name"]:
         raise BundleError("Nội dung tệp .sha256 không khớp binding của ZIP BM25 v2.")
     return content
 
 
 def unpack_index(content, cache, zip_sha):
     index = cache / f"bm25-{zip_sha[:16]}"
-    if index.exists():
+    if (index / "index_manifest.json").is_file():
         return index
+    if index.exists():
+        shutil.rmtree(index, ignore_errors=True)
     cache.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix="unpack-", dir=cache) as temp:
         stage = Path(temp).resolve()
@@ -52,10 +57,12 @@ def unpack_index(content, cache, zip_sha):
             ):
                 raise BundleError("ZIP BM25 v2 chứa đường dẫn không hợp lệ.")
             archive.extractall(stage)
+        extracted_root = stage / "bm25"
+        if not extracted_root.is_dir():
+            raise BundleError("ZIP BM25 v2 thiếu thư mục gốc bm25/.")
         try:
-            (stage / "bm25").rename(index)
+            extracted_root.rename(index)
         except FileExistsError:
-            # Another Streamlit session published the same pinned package.
             pass
     return index
 
@@ -84,8 +91,6 @@ def check_binding(index, expected):
         raise BundleError("SHA-256 hoặc binding manifest dataset không khớp bản đã ghim.")
     if manifest["documents"] != expected["target_count"] or manifest["snapshot_date"] != expected["snapshot_date"]:
         raise BundleError("Số target hoặc snapshot khác cấu hình demo.")
-    # Verify the producer's sealed inventory before importing any packaged Python.
-    # This covers transitive imports and the v6 consumer; load_index checks it again.
     for item in manifest["files"]:
         path = (index / item["path"]).resolve()
         if (not path.is_relative_to(index) or not path.is_file()
@@ -104,7 +109,7 @@ def load_adapter(index):
     if str(index) not in sys.path:
         sys.path.insert(0, str(index))
     adapter = importlib.import_module(module_name)
-    if Path(adapter.__file__).resolve() != index / "src/subset_bm25_v6.py":
+    if Path(adapter.__file__).resolve() != (index / "src/subset_bm25_v6.py").resolve():
         raise BundleError("Loader BM25 v6 nằm ngoài gói đã niêm phong.")
     return adapter
 
@@ -129,14 +134,15 @@ class Backend:
 
 
 def load_backend(zip_ref, cache_ref):
-    expected = json.loads(PINS.read_text(encoding="utf-8"))
     try:
+        expected = json.loads(PINS.read_text(encoding="utf-8"))
         path = Path(zip_ref).resolve() if zip_ref else None
         content = verified_zip(path, expected)
         index = unpack_index(content, Path(cache_ref).resolve(), expected["zip_sha256"])
         check_binding(index, expected)
         adapter = load_adapter(index)
-        backend = Backend(adapter, adapter.load_index(index))
+        state = adapter.load_index(index)
+        backend = Backend(adapter, state)
         if backend.target_count != expected["target_count"]:
             raise BundleError("Index đã nạp không có đúng 139 target.")
         return backend
@@ -144,4 +150,6 @@ def load_backend(zip_ref, cache_ref):
         raise
     except Exception as exc:
         logging.getLogger(__name__).exception("Unable to load sealed BM25 v6")
-        raise BundleError("Không xác thực được gói BM25 v2. Kiểm tra thư mục cache và môi trường Python theo Quickstart.") from exc
+        raise BundleError(
+            "Không xác thực được gói BM25 v2. Kiểm tra thư mục cache và môi trường Python theo Quickstart."
+        ) from exc

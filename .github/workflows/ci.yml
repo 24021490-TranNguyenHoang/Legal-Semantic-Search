@@ -1,0 +1,16 @@
+name: CI
+on:
+  push:
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Cài phụ thuộc nhẹ (không cần torch/model)
+        run: pip install pytest bm25s==0.3.13 numpy scipy rank_bm25 jsonschema lxml python-docx pdfplumber pypdfium2 fastapi httpx pydantic pyvi qdrant-client
+      - name: Chạy test
+        run: python -m pytest tests -q

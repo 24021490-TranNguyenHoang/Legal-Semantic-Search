@@ -1,3 +1,4 @@
+import inspect
 import os
 import sys
 from typing import Any, Dict, List, Optional
@@ -25,11 +26,53 @@ def _doc_key(item: Dict[str, Any], fallback_idx: int) -> str:
   if law_id and citation:
     return f"ref:{law_id}|{citation}"
 
-  text = str(item.get("content") or item.get("chunk_text") or "").strip()
+  text = str(
+      item.get("content")
+      or item.get("chunk_text")
+      or item.get("original_text")
+      or item.get("enriched_text")
+      or ""
+  ).strip()
   if text:
     return f"text:{law_id}|{text[:80]}"
 
   return f"idx:{fallback_idx}"
+
+
+def _build_bm25_searcher(corpus_path: Any) -> BM25Searcher:
+  path_str = str(corpus_path) if corpus_path is not None else None
+  sig = inspect.signature(BM25Searcher.__init__)
+  kwargs: Dict[str, Any] = {}
+  if "corpus_path" in sig.parameters:
+    kwargs["corpus_path"] = path_str
+  if "strict" in sig.parameters:
+    kwargs["strict"] = False
+  searcher = BM25Searcher(**kwargs)
+  if not hasattr(searcher, "corpus_loaded"):
+    searcher.corpus_loaded = bool(
+        getattr(searcher, "bm25", None) is not None
+        and getattr(searcher, "corpus", None)
+    )
+  return searcher
+
+
+def _call_search(
+    searcher: Any,
+    query_text: str,
+    document_id_filter: Optional[str],
+    law_type_filter: Optional[str],
+    year_filter: Optional[int],
+    top_k: int,
+) -> List[Dict[str, Any]]:
+  sig = inspect.signature(searcher.search)
+  kwargs: Dict[str, Any] = {"query_text": query_text, "top_k": top_k}
+  if "document_id_filter" in sig.parameters:
+    kwargs["document_id_filter"] = document_id_filter
+  if "law_type_filter" in sig.parameters:
+    kwargs["law_type_filter"] = law_type_filter
+  if "year_filter" in sig.parameters:
+    kwargs["year_filter"] = year_filter
+  return searcher.search(**kwargs)
 
 
 class HybridSearcher:
@@ -44,10 +87,14 @@ class HybridSearcher:
     cfg = get_config()
     self.default_top_k = cfg.default_top_k
     self.rrf_k = max(1, int(rrf_k))
-    self.bm25_searcher = bm25_searcher or BM25Searcher(
-        corpus_path=cfg.bm25_corpus_path,
-        strict=False,
+    self.bm25_searcher = bm25_searcher or _build_bm25_searcher(
+        getattr(cfg, "bm25_corpus_path", None)
     )
+    if not hasattr(self.bm25_searcher, "corpus_loaded"):
+      self.bm25_searcher.corpus_loaded = bool(
+          getattr(self.bm25_searcher, "bm25", None) is not None
+          and getattr(self.bm25_searcher, "corpus", None)
+      )
     self.dense_searcher = dense_searcher or DenseSearcher()
 
   def search(
@@ -78,22 +125,27 @@ class HybridSearcher:
     if self.bm25_searcher is not None and getattr(
         self.bm25_searcher, "corpus_loaded", False
     ):
-      bm25_results = self.bm25_searcher.search(
-          query_text=query_text,
-          document_id_filter=document_id_filter,
-          law_type_filter=law_type_filter,
-          year_filter=year_filter,
-          top_k=fetch_k,
-      )
-      bm25_results = [
-          item
-          for item in bm25_results
-          if float(item.get("score", 0.0)) > 0.0
-      ]
+      try:
+        bm25_results = _call_search(
+            self.bm25_searcher,
+            query_text=query_text,
+            document_id_filter=document_id_filter,
+            law_type_filter=law_type_filter,
+            year_filter=year_filter,
+            top_k=fetch_k,
+        )
+        bm25_results = [
+            item
+            for item in bm25_results
+            if float(item.get("score", 0.0)) > 0.0
+        ]
+      except Exception:
+        bm25_results = []
 
     if self.dense_searcher is not None:
       try:
-        dense_results = self.dense_searcher.search(
+        dense_results = _call_search(
+            self.dense_searcher,
             query_text=query_text,
             document_id_filter=document_id_filter,
             law_type_filter=law_type_filter,
@@ -141,6 +193,8 @@ class HybridSearcher:
         for field in (
             "content",
             "chunk_text",
+            "original_text",
+            "enriched_text",
             "law_id",
             "law_title",
             "citation_path",

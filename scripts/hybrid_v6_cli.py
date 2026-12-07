@@ -274,9 +274,15 @@ def compute_top10_diffs(
         return grouped
 
     def diff_two_runs(old_dir: Path, old_label: str) -> list[dict[str, Any]]:
+        if not old_dir.exists():
+            print(f"[WARN] Missing baseline runs dir '{old_dir}' for {old_label}; diff list will be empty.")
+            return []
         out: list[dict[str, Any]] = []
         for mode in ["bm25_only", "dense_only", "hybrid_rrf", "hybrid_rrf_rerank"]:
-            old_g = load_by_q(old_dir / f"{mode}.top10.jsonl")
+            old_file = old_dir / f"{mode}.top10.jsonl"
+            if not old_file.exists():
+                print(f"[WARN] Missing '{old_file}' for {old_label} mode={mode}.")
+            old_g = load_by_q(old_file)
             new_g = load_by_q(new_runs_dir / f"{mode}.top10.jsonl")
             for qid in [q["query_id"] for q in queries]:
                 old_map = {r["record_id"]: int(r["rank"]) for r in old_g.get(qid, [])}
@@ -397,7 +403,7 @@ def main() -> int:
         query_binding=query_binding,
         out_dense_dir=dense_dir,
         batch_size=8,
-        max_length=512,
+        max_length=hv6.DEFAULT_DENSE_MAX_LENGTH,
     )
     dense_bundle = hv6.load_dense_bundle(bm25_state, dense_dir, expected_query_binding=query_binding)
     print(
@@ -873,7 +879,7 @@ py -3.11 -m venv .venv-model
 ## 2. Sinh lại trực tiếp 139 vector từ `BAAI/bge-m3` & Bảo vệ đóng gói
 
 1. **Sinh lại độc lập 139 embedding (`139 × 1024`):**
-   - Mã hóa trực tiếp toàn bộ 139 bản ghi từ `unpacked-v6/bm25/search_inputs.jsonl` bằng `BAAI/bge-m3` (`5617a9f61b028005a4858fdac845db406aefb181`, `CLS` pooling, `max_length=512`, `float32` chuẩn hóa L2) trong `{dense_manifest["corpus_encode_elapsed_ms"]:.2f} ms`.
+   - Mã hóa trực tiếp toàn bộ 139 bản ghi từ `unpacked-v6/bm25/search_inputs.jsonl` bằng `BAAI/bge-m3` (`5617a9f61b028005a4858fdac845db406aefb181`, `CLS` pooling, `max_length={hv6.DEFAULT_DENSE_MAX_LENGTH}`, `float32` chuẩn hóa L2) trong `{dense_manifest["corpus_encode_elapsed_ms"]:.2f} ms`.
    - Đối chiếu với vector của `handoff-002` (`evidence/vector_regeneration_comparison.json`): `max_abs_diff = {vec_cmp["max_abs_diff"]:.2e}`, `min_row_cosine_similarity = {vec_cmp["min_row_cosine_similarity"]:.8f}` (`139/139` hàng khớp cosine `> 0.99999`).
 2. **Chống ghi đè & Cổng chặn đảo 2 hàng vector trước đóng gói:**
    - Bộ đóng gói từ chối ghi đè (`FileExistsError`) nếu thư mục/file đầu ra đã tồn tại; giữ nguyên vẹn SHA-256 của `handoff-001` và `handoff-002`.

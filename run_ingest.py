@@ -1,107 +1,100 @@
-import os
+from collections import Counter
 import json
+import os
 from qdrant_client import QdrantClient
-from qdrant_client.models import VectorParams, Distance
+from qdrant_client.models import Distance, PointStruct, VectorParams
 from sentence_transformers import SentenceTransformer
 
-def parse_metadata_from_filename(filename):
-    """Tự động suy luận Metadata từ tên file văn bản luật"""
-    name = filename.replace("_cleaned.txt", "").replace(".txt", "")
-    
-    # Xác định loại văn bản
-    if "QH" in name or "Luật" in name:
-        law_type = "Luật"
-    elif "NĐ" in name or "Nghị định" in name:
-        law_type = "Nghị định"
-    elif "TT" in name or "Thông tư" in name:
-        law_type = "Thông tư"
-    else:
-        law_type = "Văn bản khác"
-        
-    # Xác định năm ban hành (tìm cụm 4 chữ số năm, ví dụ 2024)
-    year = 2024 # Mặc định theo đồ án
-    for part in name.split('.'):
-        if part.isdigit() and len(part) == 4:
-            year = int(part)
-            
-    return {
-        "document_id": name,
-        "law_type": law_type,
-        "year": year
-    }
+from src.config import (
+    CHUNKS_FILE,
+    CHUNKS_JSON_FILE,
+    CLEANED_DIR,
+    COLLECTION_NAME,
+    EMBEDDING_MODEL_NAME,
+    QDRANT_PATH,
+    get_config,
+)
+from src.ingestion.chunker import assign_unique_chunk_ids, parse_and_chunk
+
 
 def main():
-    print("🚀 Bắt đầu quá trình nạp tài liệu kèm Metadata chuyên sâu...")
-    
-    cleaned_dir = "data/processed/cleaned"
-    if not os.path.exists(cleaned_dir):
-        print(f"❌ Không tìm thấy thư mục: {cleaned_dir}")
-        return
+  cfg = get_config()
+  print(
+      "🚀 Bắt đầu quá trình nạp tài liệu vào Qdrant local"
+      f" ({cfg.collection_name})..."
+  )
 
-    all_files = [f for f in os.listdir(cleaned_dir) if f.endswith(".txt")]
-    if not all_files:
-        print(f"❌ Không tìm thấy file văn bản .txt nào trong {cleaned_dir}")
-        return
+  cleaned_dir = str(cfg.cleaned_dir)
+  if not os.path.exists(cleaned_dir):
+    print(f"❌ Không tìm thấy thư mục: {cleaned_dir}")
+    return
 
-    all_chunks = []
+  all_files = sorted(f for f in os.listdir(cleaned_dir) if f.endswith(".txt"))
+  if not all_files:
+    print(f"❌ Không tìm thấy file văn bản .txt nào trong {cleaned_dir}")
+    return
 
-    for filename in all_files:
-        file_path = os.path.join(cleaned_dir, filename)
-        print(f"📂 Đang xử lý file và trích xuất Metadata: {filename}")
-        
-        with open(file_path, "r", encoding="utf-8") as f:
-            raw_text = f.read()
+  all_chunks = []
+  seen_counts = Counter()
+  for filename in all_files:
+    file_path = os.path.join(cleaned_dir, filename)
+    print(f"📂 Đang xử lý file và trích xuất Metadata: {filename}")
+    chunks = parse_and_chunk(file_path, seen_counts=seen_counts)
+    all_chunks.extend(chunks)
 
-        meta = parse_metadata_from_filename(filename)
-        
-        # Chia chunk theo Điều luật
-        raw_articles = raw_text.split("Điều ")
-        for article in raw_articles[1:]:
-            lines = article.strip().split("\n")
-            article_title = f"Điều {lines[0]}"
-            article_content = "\n".join(lines)
-            
-            all_chunks.append({
-                "document_id": meta["document_id"],
-                "law_type": meta["law_type"],
-                "year": meta["year"],
-                "article_title": article_title,
-                "chunk_text": article_content
-            })
+  assign_unique_chunk_ids(all_chunks, seen_counts=Counter())
+  unique_ids = {c.get("chunk_id") for c in all_chunks}
+  print(
+      f"📦 Tổng cộng đã gom {len(all_chunks)} chunks"
+      f" ({len(unique_ids)} chunk_id duy nhất)."
+  )
 
-    print(f"📦 Tổng cộng đã gom và gán metadata cho {len(all_chunks)} điều luật.")
+  os.makedirs(cfg.qdrant_path, exist_ok=True)
+  client = QdrantClient(path=cfg.qdrant_path)
 
-    # Khởi tạo Qdrant Client và Model Embedding
-    client = QdrantClient(host="localhost", port=6333)
-    collection_name = "legal_documents"
-    
-    if not client.collection_exists(collection_name):
-        client.create_collection(
-            collection_name=collection_name,
-            vectors_config=VectorParams(size=384, distance=Distance.COSINE)
-        )
+  print(f"🧠 Đang tải mô hình embedding: {cfg.embedding_model_name}...")
+  model = SentenceTransformer(cfg.embedding_model_name)
+  vector_size = model.get_embedding_dimension()
 
-    model = SentenceTransformer("all-MiniLM-L6-v2")
+  if client.collection_exists(cfg.collection_name):
+    client.delete_collection(collection_name=cfg.collection_name)
 
-    points = []
-    for i, chunk in enumerate(all_chunks):
-        vector = model.encode(chunk["chunk_text"]).tolist()
-        points.append({
-            "id": i,
-            "vector": vector,
-            "payload": chunk
-        })
+  client.create_collection(
+      collection_name=cfg.collection_name,
+      vectors_config=VectorParams(size=vector_size, distance=Distance.COSINE),
+  )
 
-    client.upsert(
-        collection_name=collection_name,
-        points=points
-    )
-    print(f"✅ Đã nạp thành công {len(points)} vectors kèm Metadata lên Qdrant!")
+  texts_to_embed = [
+      chunk.get("enriched_text") or chunk.get("original_text", "")
+      for chunk in all_chunks
+  ]
+  vectors = model.encode(texts_to_embed, show_progress_bar=True).tolist()
 
-    os.makedirs("data/processed", exist_ok=True)
-    with open("data/processed/chunks.json", "w", encoding="utf-8") as f:
-        json.dump(all_chunks, f, ensure_ascii=False, indent=4)
-    print("💾 Đã lưu dữ liệu chunks.json thành công!")
+  points = [
+      PointStruct(id=i, vector=vector, payload=chunk)
+      for i, (chunk, vector) in enumerate(zip(all_chunks, vectors))
+  ]
+
+  client.upsert(collection_name=cfg.collection_name, points=points)
+  print(
+      f"✅ Đã nạp thành công {len(points)} vectors vào {cfg.qdrant_path}"
+      f" (collection: {cfg.collection_name})!"
+  )
+
+  os.makedirs(os.path.dirname(cfg.chunks_file), exist_ok=True)
+  with open(cfg.chunks_file, "w", encoding="utf-8", newline="\n") as f:
+    for chunk in all_chunks:
+      f.write(json.dumps(chunk, ensure_ascii=False) + "\n")
+
+  os.makedirs(os.path.dirname(cfg.chunks_json_file), exist_ok=True)
+  with open(cfg.chunks_json_file, "w", encoding="utf-8") as f:
+    json.dump(all_chunks, f, ensure_ascii=False, indent=2)
+
+  print(
+      f"💾 Đã lưu dữ liệu chunks tại {cfg.chunks_file} và"
+      f" {cfg.chunks_json_file}!"
+  )
+
 
 if __name__ == "__main__":
-    main()
+  main()
