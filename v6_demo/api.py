@@ -2,6 +2,7 @@
 import logging
 import os
 from contextlib import asynccontextmanager
+from hashlib import sha256
 from pathlib import Path
 from threading import Thread
 from time import monotonic
@@ -9,7 +10,7 @@ from typing import Literal
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -19,7 +20,13 @@ from .workers import DeadlineExceeded, LOAD_TIMEOUT_S, SEARCH_TIMEOUT_S, WorkerE
 
 
 WEB = Path(__file__).with_name("web")
+TT38_PDF = Path(os.environ.get("VTLS_ASSET_ROOT", str(WEB.parents[1]))) / (
+    "data/raw/official/38-2024-TT-BGTVT/congbao-1355-1356.pdf"
+)
+TT38_PDF_SHA256 = "e27582e2bce4aee27ebc85ffc43731790f887782375ab76e52e2f61981603689"
 Mode = Literal["bm25", "dense", "hybrid", "hybrid_rerank"]
+Law = Literal["35/2024/QH15", "36/2024/QH15", "168/2024/NĐ-CP",
+              "35/2024/TT-BGTVT", "38/2024/TT-BGTVT", "51/2024/TT-BGTVT"]
 
 
 class SearchRequest(BaseModel):
@@ -27,6 +34,10 @@ class SearchRequest(BaseModel):
     query: str = Field(max_length=1000)
     top_k: int = Field(default=10, ge=1, le=20)
     prefer_conditions: bool = False
+    explain_conditions: bool = False
+    guided: bool = False
+    law_id: Law | None = None
+    vehicle: Literal["car", "motorcycle", "pedestrian"] | None = None
 
 
 def create_app(service_factory=Service):
@@ -43,7 +54,8 @@ def create_app(service_factory=Service):
     async def lifespan(app):
         if os.environ.get("VTLS_PRELOAD") == "1":
             Thread(target=warm, args=(("bm25",),), daemon=True).start()
-            models = tuple(mode for mode in ("hybrid", "hybrid_rerank")
+            preload_model_modes = ("hybrid", "hybrid_rerank") if os.environ.get("VTLS_PRELOAD_RERANK") == "1" else ("hybrid",)
+            models = tuple(mode for mode in preload_model_modes
                            if workers.initial["modes"][mode]["phase"] != "disabled")
             if models:
                 Thread(target=warm, args=(models,), daemon=True).start()
@@ -64,6 +76,17 @@ def create_app(service_factory=Service):
     @app.get("/", include_in_schema=False)
     def home():
         return FileResponse(WEB / "index.html")
+
+    @app.get("/sources/tt38-cong-bao.pdf", include_in_schema=False)
+    def tt38_pdf():
+        try:
+            content = TT38_PDF.read_bytes()
+        except OSError as exc:
+            raise HTTPException(404, detail="Thiếu bản Công báo trong repository. Xem liên kết Công báo Chính phủ.") from exc
+        if sha256(content).hexdigest() != TT38_PDF_SHA256:
+            raise HTTPException(409, detail="SHA-256 của bản Công báo khác với hồ sơ nguồn.")
+        return Response(content, media_type="application/pdf",
+                        headers={"Content-Disposition": 'inline; filename="38-2024-TT-BGTVT-cong-bao.pdf"'})
 
     @app.get("/api/status")
     def status():
@@ -102,7 +125,12 @@ def create_app(service_factory=Service):
         deadline = request.state.started + SEARCH_TIMEOUT_S
         try:
             args = (payload.mode, normalized, payload.top_k)
-            if payload.prefer_conditions and payload.mode in ("hybrid", "hybrid_rerank"):
+            prefer = payload.prefer_conditions and payload.mode in ("hybrid", "hybrid_rerank")
+            if payload.guided or payload.law_id or payload.vehicle:
+                args += (prefer, payload.explain_conditions, payload.guided, payload.law_id, payload.vehicle)
+            elif payload.explain_conditions:
+                args += (prefer, True)
+            elif prefer:
                 args += (True,)
             result = workers.request(payload.mode, "search", args, deadline)
         except DeadlineExceeded as exc:
@@ -113,7 +141,7 @@ def create_app(service_factory=Service):
         except Exception as exc:
             logging.getLogger(__name__).exception("Live %s query failed", payload.mode)
             raise HTTPException(500, detail={"mode":payload.mode,"message":"Lỗi nội bộ khi tra cứu."}) from exc
-        result["state"] = "results" if result["results"] else "no_hits"
+        result.setdefault("state", "results" if result["results"] else "no_hits")
         return result
 
     @app.get("/api/records/{record_id}")

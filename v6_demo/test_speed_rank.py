@@ -79,6 +79,17 @@ class SpeedRankTests(TestCase):
         candidates[1]["record"]["rows"][0]["source_cell_ids"].remove("3")
         self.assertEqual(speed_rank.build_catalog(candidates)[0], {})
 
+    def test_cross_check_preserves_ranks_and_explains_outside_bounds(self):
+        q = "Ở đúng 60km/h cần cách xe trước bao nhiêu mét?"
+        shown = self.answer["results"][:2]
+        decision = speed_rank.explain(q, shown, self.catalog)
+        self.assertIsNone(decision["reference"]["rank"])
+        self.assertEqual(decision["reference"]["interval"], "V = 60")
+        self.assertEqual(decision["reference"]["metres"], "35")
+        self.assertEqual(decision["statuses"]["interval"], "speed_outside")
+        self.assertEqual([r["rank"] for r in shown], [1, 2])
+        self.assertIsNone(speed_rank.explain("Khoảng cách ở tốc độ ≤ 60 km/h?", shown, self.catalog))
+
     def test_does_not_inject_missing_candidate(self):
         answer = {"results": self.answer["results"][:2], "rrf_top_pool": self.answer["results"][:2]}
         self.assertEqual(speed_rank.rerank("Khoảng cách ở 60 km/h?", answer, self.catalog, 2)["results"],

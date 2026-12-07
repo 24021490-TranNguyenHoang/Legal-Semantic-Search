@@ -13,13 +13,13 @@ from threading import Condition, Lock
 from time import perf_counter
 from zipfile import ZipFile
 
-from . import condition_rank, speed_rank
+from . import condition_rank, precision_rank, public_rank, speed_rank
 
 
 HERE = Path(__file__).resolve().parent
 PINS = json.loads((HERE / "pins.json").read_bytes())
 MODES = ("bm25", "dense", "hybrid", "hybrid_rerank")
-DEMO_BUILD = "v6-windows-four-modes.2"
+DEMO_BUILD = "v6-project2-accuracy.1"
 RERANK_DEPTH = 10
 RERANK_WEIGHTS_SHA = "d9e3e081faff1eefb84019509b2f5558fd74c1a05a2c7db22f74174fcedb5286"
 HYBRID_ROOT = "v6_hybrid_handoff_v3"
@@ -137,6 +137,7 @@ class Service:
         self.resources = {}
         self.bm25_root = None
         self.condition_catalog = None
+        self.public_catalog = None
 
     def status(self):
         with self.cv:
@@ -161,7 +162,6 @@ class Service:
         if mode == "hybrid":
             return self.ensure("dense")
         if mode == "hybrid_rerank":
-            hybrid, dense, encoder = self.ensure("hybrid")
             hint = os.environ.get("VTLS_RERANKER_SNAPSHOT")
             if not hint:
                 from huggingface_hub import try_to_load_from_cache
@@ -177,6 +177,7 @@ class Service:
             with weights.open("rb") as file:
                 if hashlib.file_digest(file, "sha256").hexdigest() != RERANK_WEIGHTS_SHA:
                     raise DemoError("SHA-256 trọng số BGE Reranker không khớp revision đã ghim.")
+            hybrid, dense, encoder = self.ensure("hybrid")
             reranker = hybrid.load_pinned_reranker(
                 model_id=str(path.resolve()), revision=PINS["reranker_revision"], local_files_only=True
             )
@@ -236,63 +237,120 @@ class Service:
             self.cv.notify_all()
         return result
 
-    def search(self, mode, query, top_k, prefer_conditions=False):
+    def distance_catalog(self, adapter, state):
+        if self.condition_catalog is None:
+            self.condition_catalog = speed_rank.build_catalog(
+                adapter.read_loaded(state, row["record_id"])["dataset_response"]
+                for row in state["mapping"] if row["record_type"] in {"table-retrieval.v1", "source-retrieval.v1"}
+            )
+        return self.condition_catalog
+
+    def search(self, mode, query, top_k, prefer_conditions=False, explain_conditions=False,
+               guided=False, law_id=None, vehicle=None):
+        profile = public_rank.classify(query) if guided else None
+        route = precision_rank.identify(query) if guided else None
+        if guided:
+            detected = profile.vehicle if profile else public_rank.detect_vehicle(query)
+            if detected and vehicle and detected != vehicle:
+                return {"mode": None, "requested_mode": mode, "query": query, "results": [], "guided": True,
+                        "state": "clarification", "clarification": "vehicle", "vehicle_in_query": detected,
+                        "message": "Phương tiện đã chọn khác câu hỏi. Hãy sửa câu hỏi hoặc chọn lại."}
+            vehicle = vehicle or detected
+            gate = public_rank.gate(query, profile, vehicle, route=route)
+            if gate:
+                state, message = gate
+                return {"mode": None, "requested_mode": mode, "query": query, "results": [], "guided": True,
+                        "state": state, "message": message,
+                        "clarification": "vehicle" if state == "clarification" else None}
         result = self.ensure(mode)
         start = perf_counter()
         from .vector_store import VectorStoreError
 
         try:
             with self.read_lock:
-                answer = self.rank(mode, result, query, top_k, prefer_conditions)
+                answer = self.rank(mode, result, query, top_k, prefer_conditions, law_id)
+                check = None
+                gate = None
+                hits = answer["results"]
+                wording = speed_rank.normalized(query)
+                if speed_rank.DISTANCE.search(wording) and speed_rank.exact_speed(wording) is not None:
+                    catalog = self.distance_catalog(*self.resources["bm25"]) if guided or explain_conditions else None
+                    distance = public_rank.distance_reference(query, hits, catalog) if guided else None
+                else:
+                    catalog, distance = None, None
+                if guided and (profile or distance or route):
+                    if self.public_catalog is None:
+                        adapter, state = self.resources["bm25"]
+                        self.public_catalog = [(row, adapter.read_loaded(state, row["record_id"])["dataset_response"])
+                                               for row in state["mapping"]]
+                    hits, evidence, gate = public_rank.promote(
+                        query, profile, vehicle, self.public_catalog, hits, mode, law_id, top_k, distance, route=route
+                    )
+                    if evidence:
+                        hits[0].update(dataset_version=PINS["dataset_version"], index_version=PINS["index_version"],
+                                       experimental=True, release_eligible=False)
+                if explain_conditions and catalog:
+                    check = speed_rank.explain(query, hits, catalog)
+                    if law_id and law_id != "38/2024/TT-BGTVT":
+                        check = None
         except VectorStoreError as exc:
             with self.cv:
                 for affected in ("dense", "hybrid", "hybrid_rerank"):
                     if self.entries[affected]["phase"] == "ready":
                         self.entries[affected].update(phase="error", message=str(exc))
             raise DemoError(str(exc)) from exc
-        return {"mode":mode, "query":query, "results":answer["results"],
+        return {"mode":mode, "query":query, "results":hits, "guided":guided, "law_id":law_id,
+                **({"state":gate[0], "message":gate[1]} if gate else {}),
                 **({"ranking": answer["ranking"]} if "ranking" in answer else {}),
+                **({"distance_check": check} if check else {}),
                 "timings_ms":answer["timings_ms"], "search_ms":(perf_counter()-start)*1000,
                 "vector_backend": None if mode == "bm25" else self.vector_backend}
 
-    def rank(self, mode, resource, query, top_k, prefer_conditions=False):
+    def rank(self, mode, resource, query, top_k, prefer_conditions=False, law_id=None):
         if mode == "bm25":
             adapter, state = resource
-            return adapter.search_loaded(state, query, top_k=top_k)
+            return adapter.search_loaded(state, query, top_k=top_k, **({"law_id": law_id} if law_id else {}))
         hybrid, dense, encoder = resource[:3]
         adapter, state = self.resources["bm25"]
+        pool_size = len(state["mapping"]) if law_id else None
+
+        def filter_law(results):
+            return ([dict(hit, rank=index) for index, hit in enumerate(
+                (hit for hit in results if hit["law_id"] == law_id), 1)] if law_id else results)
+
         if mode == "dense":
-            answer = hybrid.search_dense_only(state, dense, encoder, query, top_k=top_k)
-            return {"results": answer["results"], "timings_ms": {"total_ms": answer["measured_total_ms"]}}
+            answer = hybrid.search_dense_only(state, dense, encoder, query, top_k=pool_size or top_k)
+            return {"results": filter_law(answer["results"])[:top_k],
+                    "timings_ms": {"total_ms": answer["measured_total_ms"]}}
+        wording = speed_rank.normalized(query)
+        prefer_distance = (prefer_conditions and bool(speed_rank.DISTANCE.search(wording))
+                           and speed_rank.exact_speed(wording) is not None)
         answer = hybrid.search_hybrid_rrf(
-            adapter, state, dense, encoder, query, top_k=top_k, rrf_k=PINS["rrf_k"]
+            adapter, state, dense, encoder, query, top_k=pool_size or top_k, rrf_k=PINS["rrf_k"],
+            **({"rrf_pool_k": pool_size} if pool_size else {})
         )
+        if law_id:
+            answer["rrf_top_pool"] = filter_law(answer["rrf_top_pool"])
+            answer["results"] = answer["rrf_top_pool"][:top_k]
         if mode == "hybrid":
-            if prefer_conditions:
-                if self.condition_catalog is None:
-                    self.condition_catalog = speed_rank.build_catalog(
-                        adapter.read_loaded(state, row["record_id"])["dataset_response"]
-                        for row in state["mapping"]
-                        if row["record_type"] in {"table-retrieval.v1", "source-retrieval.v1"}
-                    )
-                return speed_rank.rerank(query, answer, self.condition_catalog, top_k)
+            if prefer_distance:
+                return speed_rank.rerank(query, answer, self.distance_catalog(adapter, state), top_k)
             return answer
         candidates = answer["rrf_top_pool"][:RERANK_DEPTH]
+        if not candidates:
+            return {**answer, "ranking": {"reranked_candidates": 0}}
         ranked = hybrid.rerank_rrf_candidates(state, resource[3], query, candidates,
                                                top_k=len(candidates) if prefer_conditions else min(top_k, len(candidates)))
-        timings = {**answer["timings_ms"], "rerank_only_ms": ranked["rerank_only_ms"]}
         ranking = {"reranked_candidates": len(candidates)}
+        results = ranked["results"] + answer["rrf_top_pool"][len(candidates):]
+        timings = {**answer["timings_ms"], "rerank_only_ms": ranked["rerank_only_ms"]}
         if not prefer_conditions:
-            return {"results": ranked["results"] + answer["results"][len(candidates):],
-                    "ranking": ranking, "timings_ms": timings}
-        # Score all ten as usual. The remaining RRF candidates retain their RRF
-        # scores. Conditions can promote a sourced candidate before the display cut.
-        pool = ranked["results"] + answer["rrf_top_pool"][len(candidates):]
+            return {"results": results[:top_k], "ranking": ranking, "timings_ms": timings}
         start = perf_counter()
-        option = condition_rank.rerank(
-            query, pool, lambda rid: adapter.read_loaded(state, rid)["dataset_response"], top_k
+        checked = condition_rank.rerank(
+            query, results, lambda rid: adapter.read_loaded(state, rid)["dataset_response"], top_k
         )
-        return {"results": option["results"], "ranking": {**ranking, **option["condition_policy"]},
+        return {"results": checked["results"], "ranking": {**ranking, **checked["condition_policy"]},
                 "timings_ms": {**timings, "condition_check_ms": (perf_counter() - start) * 1000}}
 
     def detail(self, record_id):
@@ -304,4 +362,11 @@ class Service:
         with self.read_lock:
             if record_id not in state["consumer"].targets:
                 raise KeyError(record_id)
-            return adapter.read_loaded(state, record_id)
+            envelope = adapter.read_loaded(state, record_id)
+            response = envelope["dataset_response"]
+            if response["record_type"] == "table-retrieval.v1":
+                row = speed_rank.distance_row(response["record"])
+                if row:
+                    _, rules = self.distance_catalog(adapter, state)
+                    envelope["related_distance_rules"] = [rid for rid, owner in rules.items() if owner == row.owner]
+            return envelope

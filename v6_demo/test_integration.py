@@ -10,7 +10,9 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 
 import numpy as np
+from fastapi.testclient import TestClient
 
+from .api import TT38_PDF, TT38_PDF_SHA256, app
 from .backend import DemoError, RERANK_DEPTH, Service, checked_archive
 from .query import classify
 from .smoke import request
@@ -18,6 +20,21 @@ from .vector_store import DIM, QdrantScores, VectorStoreError
 
 
 class ModeTests(TestCase):
+    def test_gazette_pdf_is_inline_and_bound_to_source(self):
+        from hashlib import sha256
+
+        client = TestClient(app)
+        route = "/sources/tt38-cong-bao.pdf"
+        response = client.get(route)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["content-type"], "application/pdf")
+        self.assertTrue(response.headers["content-disposition"].startswith("inline;"))
+        self.assertEqual(sha256(response.content).hexdigest(), TT38_PDF_SHA256)
+        with patch("v6_demo.api.TT38_PDF_SHA256", "0" * 64):
+            self.assertEqual(client.get(route).status_code, 409)
+        with patch("v6_demo.api.TT38_PDF", TT38_PDF.with_name("missing-source.pdf")):
+            self.assertEqual(client.get(route).status_code, 404)
+
     def test_dense_failure_preserves_bm25_and_original_error(self):
         service = Service()
         with patch.object(service, "start", side_effect=[("BM25",), DemoError("pinned encoder unavailable")]) as start:
@@ -53,6 +70,14 @@ class ModeTests(TestCase):
         answer = service.rank("hybrid_rerank", resource, "fixture", 20)
         self.assertEqual(hybrid.rerank_rrf_candidates.call_args.args[-1], hits[:RERANK_DEPTH])
         self.assertEqual(answer["results"], reversed_prefix + hits[RERANK_DEPTH:])
+        query = "Ô tô vượt đèn đỏ bị phạt bao nhiêu?"
+        with patch("v6_demo.backend.condition_rank.rerank", return_value={
+            "results": hits[:3], "condition_policy": {"policy": "fixture"},
+        }) as conditions:
+            answer = service.rank("hybrid_rerank", resource, query, 3, prefer_conditions=True)
+        self.assertEqual(conditions.call_args.args[:2], (query, reversed_prefix + hits[RERANK_DEPTH:]))
+        self.assertEqual(answer["ranking"]["policy"], "fixture")
+        self.assertEqual(answer["results"], hits[:3])
 
     def test_explicit_demo_guards(self):
         self.assertEqual(classify("  ")[1], "empty")

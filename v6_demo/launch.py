@@ -70,9 +70,10 @@ def package_path(kind):
     setting = f"VTLS_{kind.upper()}_ZIP"
     name = PINS[kind + "_zip"]
     hint = os.environ.get(setting)
-    candidates = ([Path(hint)] if hint else
-                  [directory / name for directory in (ROOT, ROOT / "staging", ROOT / "artifacts",
-                   ROOT / "staging/huy-hybrid-v6-001/worktree/artifacts")])
+    shared = Path(os.environ.get("VTLS_ASSET_ROOT", ROOT))
+    directories = (ROOT, ROOT / "staging", ROOT / "artifacts", shared / "staging",
+                   shared / "artifacts", shared / "staging/huy-hybrid-v6-001/worktree/artifacts")
+    candidates = [Path(hint)] if hint else [directory / name for directory in directories]
     path = next((candidate for candidate in candidates if candidate.is_file()), candidates[0]).resolve()
     os.environ[setting] = str(path)
     if kind == "hybrid" and not path.is_file():
@@ -105,28 +106,31 @@ def main():
     parser.add_argument("--profile", choices=("full", "bm25"), default="full")
     parser.add_argument("--preload", action=argparse.BooleanOptionalAction, default=True,
                         help="Preload the modes for this profile.")
+    parser.add_argument("--preload-reranker", action="store_true", help="Preload the CPU-heavy cross-encoder too.")
     parser.add_argument("--open-browser", action="store_true", help="Open or reuse the matching local demo.")
     args = parser.parse_args()
     if sys.version_info[:2] != (3, 11) or struct.calcsize("P") != 8 or sys.prefix == sys.base_prefix:
         parser.exit(2, "Cần chạy bằng Python 3.11 64-bit trong venv của dự án.\n")
-    try:
-        package_path("bm25")
-        if args.profile == "full":
-            package_path("hybrid")
-    except (DemoError, OSError) as exc:
-        parser.exit(2, f"Không thể khởi động demo: {exc}\n")
+    for kind in (("bm25", "hybrid") if args.profile == "full" else ("bm25",)):
+        try:
+            package_path(kind)
+        except (DemoError, OSError) as exc:
+            print(f"Gói {kind} chưa khả dụng. Giao diện vẫn mở để báo lỗi theo chế độ: {exc}",
+                  file=sys.stderr, flush=True)
     os.environ.setdefault("VTLS_VECTOR_BACKEND", "local")
     os.environ["VTLS_PROFILE"] = args.profile
     os.environ["VTLS_ENABLE_RERANK"] = "1" if args.profile == "full" else "0"
     os.environ["VTLS_PRELOAD"] = "1" if args.preload or args.open_browser else "0"
+    os.environ["VTLS_PRELOAD_RERANK"] = "1" if args.preload_reranker else "0"
     os.environ.setdefault("HF_HUB_OFFLINE", "1")
     os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
     os.environ.setdefault("OMP_NUM_THREADS", "4")
     os.environ.setdefault("MKL_NUM_THREADS", "4")
-    cache = ROOT / "staging/huy-hybrid-v6-qa-001/model-cache"
+    shared = Path(os.environ.get("VTLS_ASSET_ROOT", ROOT))
+    cache = shared / "staging/huy-hybrid-v6-qa-001/model-cache"
     if cache.is_dir():
         os.environ.setdefault("HF_HOME", str(cache))
-    reranker = (ROOT / "staging/qdrant-general-ranking-001/hf-reranker/hub/"
+    reranker = (shared / "staging/qdrant-general-ranking-001/hf-reranker/hub/"
                 "models--BAAI--bge-reranker-v2-m3/snapshots" / PINS["reranker_revision"])
     if reranker.is_dir():
         os.environ.setdefault("VTLS_RERANKER_SNAPSHOT", str(reranker))

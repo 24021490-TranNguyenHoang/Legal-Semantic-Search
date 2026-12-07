@@ -3,7 +3,7 @@ import re
 import unicodedata
 
 
-OFF_TOPIC = re.compile(r"\b(?:làm bánh|nấu món|nấu ăn|dự báo thời tiết|kết quả bóng đá)\b")
+OFF_TOPIC = re.compile(r"\b(?:làm bánh|nướng bánh|nấu món|nấu ăn|dự báo thời tiết|kết quả bóng đá)\b")
 TRAFFIC = re.compile(r"\b(?:xe|lái|giao thông|đường bộ|tốc độ|đèn đỏ|biển báo|giấy phép)\b")
 ALTERED = re.compile(r"\b(?:xe độ(?: chế)?|độ chế xe)\b")
 SPECIFIC = re.compile(r"\b(?:tự chế|tự lắp ráp|thay đổi kết cấu|đã đăng ký)\b")
