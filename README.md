@@ -965,3 +965,9 @@ Loader BM25 v1 sẽ từ chối policy draft; chưa yêu cầu nhóm chuyển ph
 Xem [contract draft](docs/design/data_model_v1/Experimental_Dataset_Draft_Contract.md),
 [kiểm chứng](docs/reviews/Experimental_Dataset_Draft_Verification.md) và
 [STATUS](docs/progress/STATUS.md). Exit0 chỉ xác nhận kỹ thuật; exit1 là lỗi.
+
+## Bộ câu hỏi giao thông mẫu
+
+`config/traffic_questions_sample.v1.jsonl` có 150 câu hỏi tiếng Việt thuộc 10 nhóm chủ đề, với cách hỏi trực tiếp, diễn đạt đời thường và tình huống cụ thể. Đây là bộ câu hỏi mẫu để thử truy vấn; file không có đáp án, nhãn relevance hoặc qrels nên không phải benchmark đã đánh giá.
+
+Bộ câu hỏi này đứng riêng, không thay đổi corpus/index hoặc các bộ truy vấn đánh giá đang dùng. Muốn dùng để đo chất lượng retrieval, cần rà độ bao phủ trên corpus cố định và gán nhãn relevance cho từng câu trước.
