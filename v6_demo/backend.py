@@ -13,7 +13,7 @@ from threading import Condition, Lock
 from time import perf_counter
 from zipfile import ZipFile
 
-from . import condition_rank, precision_rank, public_rank, speed_rank
+from . import answer_selection, condition_rank, precision_rank, public_rank, speed_rank
 
 
 HERE = Path(__file__).resolve().parent
@@ -249,19 +249,13 @@ class Service:
                guided=False, law_id=None, vehicle=None):
         profile = public_rank.classify(query) if guided else None
         route = precision_rank.identify(query) if guided else None
+        gate = None
         if guided:
             detected = profile.vehicle if profile else public_rank.detect_vehicle(query)
             if detected and vehicle and detected != vehicle:
-                return {"mode": None, "requested_mode": mode, "query": query, "results": [], "guided": True,
-                        "state": "clarification", "clarification": "vehicle", "vehicle_in_query": detected,
-                        "message": "Phương tiện đã chọn khác câu hỏi. Hãy sửa câu hỏi hoặc chọn lại."}
+                gate = "clarification", "Phương tiện đã chọn khác câu hỏi. Hãy sửa câu hỏi hoặc chọn lại."
             vehicle = vehicle or detected
-            gate = public_rank.gate(query, profile, vehicle, route=route)
-            if gate:
-                state, message = gate
-                return {"mode": None, "requested_mode": mode, "query": query, "results": [], "guided": True,
-                        "state": state, "message": message,
-                        "clarification": "vehicle" if state == "clarification" else None}
+            gate = gate or public_rank.gate(query, profile, vehicle, route=route)
         result = self.ensure(mode)
         start = perf_counter()
         from .vector_store import VectorStoreError
@@ -270,25 +264,21 @@ class Service:
             with self.read_lock:
                 answer = self.rank(mode, result, query, top_k, prefer_conditions, law_id)
                 check = None
-                gate = None
                 hits = answer["results"]
                 wording = speed_rank.normalized(query)
                 if speed_rank.DISTANCE.search(wording) and speed_rank.exact_speed(wording) is not None:
                     catalog = self.distance_catalog(*self.resources["bm25"]) if guided or explain_conditions else None
-                    distance = public_rank.distance_reference(query, hits, catalog) if guided else None
                 else:
-                    catalog, distance = None, None
-                if guided and (profile or distance or route):
+                    catalog = None
+                selection = ("related" if hits else "not_found", None, None)
+                if guided:
                     if self.public_catalog is None:
                         adapter, state = self.resources["bm25"]
                         self.public_catalog = [(row, adapter.read_loaded(state, row["record_id"])["dataset_response"])
                                                for row in state["mapping"]]
-                    hits, evidence, gate = public_rank.promote(
-                        query, profile, vehicle, self.public_catalog, hits, mode, law_id, top_k, distance, route=route
+                    selection = answer_selection.choose(
+                        query, hits, mode, profile, vehicle, route, gate, self.public_catalog, law_id, catalog
                     )
-                    if evidence:
-                        hits[0].update(dataset_version=PINS["dataset_version"], index_version=PINS["index_version"],
-                                       experimental=True, release_eligible=False)
                 if explain_conditions and catalog:
                     check = speed_rank.explain(query, hits, catalog)
                     if law_id and law_id != "38/2024/TT-BGTVT":
@@ -299,8 +289,10 @@ class Service:
                     if self.entries[affected]["phase"] == "ready":
                         self.entries[affected].update(phase="error", message=str(exc))
             raise DemoError(str(exc)) from exc
+        status, selected, message = selection
         return {"mode":mode, "query":query, "results":hits, "guided":guided, "law_id":law_id,
-                **({"state":gate[0], "message":gate[1]} if gate else {}),
+                "answer": selected, "answer_status": status, "answer_message": message,
+                **({"state": "clarification", "clarification": "vehicle", "message": message} if status == "clarify" else {}),
                 **({"ranking": answer["ranking"]} if "ranking" in answer else {}),
                 **({"distance_check": check} if check else {}),
                 "timings_ms":answer["timings_ms"], "search_ms":(perf_counter()-start)*1000,

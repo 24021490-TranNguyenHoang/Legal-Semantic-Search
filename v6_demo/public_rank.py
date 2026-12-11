@@ -224,7 +224,7 @@ def promote(query, profile, vehicle, catalogue, hits, mode, law, top_k, distance
                                 evidence["citation"], row, evidence))
         if not matches:
             return [], None, ("source_gap",
-                              "Chưa tìm thấy căn cứ khớp điều kiện của câu hỏi trong dữ liệu v6 và bộ lọc đã chọn.")
+                              "Chưa tìm thấy căn cứ khớp điều kiện của câu hỏi trong dữ liệu và bộ lọc đã chọn.")
     elif profile:
         matches = list(candidates(profile, vehicle, catalogue, law, None, base))
     if not matches and distance and distance["reference"]:
@@ -245,7 +245,7 @@ def promote(query, profile, vehicle, catalogue, hits, mode, law, top_k, distance
         strict_families = {"red_light", "wrong_way", "helmet", "phone", "no_license",
                            "no_belt", "no_plate", "speed_fine"}
         if profile and profile.penalty and profile.family in strict_families:
-            return [], None, ("source_gap", "Chưa tìm thấy căn cứ đủ rõ cho đúng hành vi và loại xe trong bộ v6.")
+            return [], None, ("source_gap", "Chưa tìm thấy căn cứ đủ rõ cho đúng hành vi và loại xe trong bộ dữ liệu.")
         return hits[:top_k], None, None
     _, _, _, row, evidence = min(matches, key=lambda item: item[:3])
     rid = row["record_id"]

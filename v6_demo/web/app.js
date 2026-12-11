@@ -326,7 +326,7 @@ function showEvidence(parent, hit) {
   if (!evidence) return;
   const panel = node("div", null, "evidence-preview");
   const type = evidence.evidence_kind === "attached" ? "Căn cứ đọc kèm được đưa lên đầu" : evidence.basis;
-  panel.append(node("strong", type));
+  if (type) panel.append(node("strong", type));
   if (hit.base_rank == null) textBlock(panel, "Căn cứ bổ sung ngoài Top-K gốc của chế độ.");
   else if (hit.base_rank !== hit.rank) textBlock(panel, "Hạng gốc " + hit.base_rank);
   if (evidence.lead_excerpt) textBlock(panel, evidence.lead_excerpt);
@@ -375,8 +375,30 @@ function answerFirst(parent, hit, subheading = "Câu trả lời từ kết qu�
       if (answer.isConnected) preview.textContent = "Chưa mở được nội dung nguồn. " + err.message;
     });
   }
-  appendReader(answer, hit, "Đọc căn cứ hạng 1");
+  appendReader(answer, hit, "Đọc căn cứ");
   parent.append(answer);
+}
+
+function displayAnswer(parent, data, legacyHeading) {
+  if (!data.answer_status) {
+    if (data.results.length) answerFirst(parent, data.results[0], legacyHeading);
+    return;
+  }
+  const answer = data.answer;
+  if (answer) {
+    const heading = data.answer_status === "direct" ? "Câu trả lời có căn cứ" : "Trích đoạn liên quan";
+    if (!answer.outside_top_k) textBlock(parent, "Hạng truy hồi " + answer.original_rank);
+    answerFirst(parent, {
+      record_id: answer.record_id, law_id: answer.law_id, citation_path: answer.citation,
+      rank: answer.original_rank, base_rank: answer.original_rank, evidence_match: answer,
+    }, heading);
+    textBlock(parent, data.answer_message);
+  } else if (data.answer_status === "related" && data.results.length) {
+    answerFirst(parent, data.results[0], "Trích đoạn liên quan");
+    textBlock(parent, data.answer_message);
+  } else if (data.answer_message && data.results.length) {
+    textBlock(parent, data.answer_message);
+  }
 }
 
 function showVehicleChoices(parent, request) {
@@ -406,7 +428,7 @@ function drawResults(data, request) {
   results.append(summary);
   if (!data.results.length) setNotice(data.message || "Không tìm thấy căn cứ phù hợp trong bộ dữ liệu thử nghiệm.");
   if (data.clarification === "vehicle") showVehicleChoices(results, request);
-  if (data.results.length) answerFirst(results, data.results[0]);
+  displayAnswer(results, data);
   drawDistanceCheck(data);
   if (data.results.length) results.append(node("h3", "Danh sách theo thứ hạng", "ranked-title"));
   for (const hit of data.results) {
@@ -476,7 +498,7 @@ function prepareComparison(request) {
 function renderComparisonResult(card, data, request) {
   if (!data.results.length) textBlock(card, data.message || "Không tìm thấy căn cứ.");
   if (data.clarification === "vehicle") showVehicleChoices(card, request);
-  if (data.results.length) answerFirst(card, data.results[0], "Câu trả lời hạng 1");
+  displayAnswer(card, data, "Câu trả lời hạng 1");
   const check = data.distance_check;
   if (check?.reference) {
     textBlock(card, "Đối chiếu: " + referenceLabel(check) + referenceRank(check.reference));

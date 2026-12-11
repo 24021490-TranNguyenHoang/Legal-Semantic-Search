@@ -20,6 +20,61 @@ from .vector_store import DIM, QdrantScores, VectorStoreError
 
 
 class ModeTests(TestCase):
+    def test_table_answer_binds_lead_and_cells(self):
+        from .answer_selection import _answer
+
+        locator = {"page_start": 7, "page_end": 7}
+        proof = {"locator": locator, "span_id": "fixture-lead"}
+        cell = {"cell_id": "fixture-cell", "source_pdf_sha256": "fixture-hash",
+                "source_slices": [{"locator": locator, "quote": "V = 60"}]}
+        detail = {"record_type": "table-retrieval.v1", "record": {
+            "source_proof": [proof], "cells": [cell], "rows": [{"source_cell_ids": [cell["cell_id"]]}],
+        }}
+        row = {"record_id": "fixture-row", "law_id": "38/2024/TT-BGTVT"}
+        evidence = {"quote": "V = 60 → 35 m"}
+        answer = _answer(row, detail, evidence, [{"record_id": row["record_id"], "rank": 3}])
+        self.assertEqual(answer["original_rank"], 3)
+        self.assertEqual(answer["source_proofs"], [proof, {**cell["source_slices"][0],
+                         "cell_id": cell["cell_id"], "raw_sha256": cell["source_pdf_sha256"]}])
+        self.assertIsNone(_answer(row, detail, {**evidence, "source_cell_ids": ["wrong"]}, []))
+
+    def test_guided_gap_and_vehicle_clarification_preserve_candidates(self):
+        service = Service()
+        service.public_catalog = []
+        hits = [{"record_id": "fixture", "rank": 1}]
+        with patch.object(service, "ensure"), patch.object(service, "rank", return_value={
+            "results": hits, "timings_ms": {},
+        }):
+            native = service.search("hybrid", "Mất bằng lái ô tô còn hạn thì có phải thi lại không?", 10)
+            guided = service.search("hybrid", "Mất bằng lái ô tô còn hạn thì có phải thi lại không?", 10, guided=True)
+            conflicting = service.search("hybrid", "Ô tô vượt đèn đỏ bị phạt bao nhiêu?", 10,
+                                         guided=True, vehicle="motorcycle")
+        self.assertEqual(native["results"], guided["results"])
+        self.assertEqual(guided["results"], conflicting["results"])
+        self.assertEqual(native["answer_status"], "related")
+        self.assertEqual(guided["answer_status"], "not_found")
+        self.assertEqual(conflicting["answer_status"], "clarify")
+        self.assertIsNone(conflicting["answer"])
+
+    def test_guided_answer_outside_top_k_retains_source_and_original_results(self):
+        service = Service()
+        selected = {"record_id": "sourced", "law_id": "35/2024/QH15",
+                    "citation_path": "35/2024/QH15 > Điều 7 > Khoản 4"}
+        proof = {"original_locator": {"use": "target", "locator": {"paragraph_index": 14}}}
+        detail = {"record_type": "chunk.v1", "record": {"text_original": "Cấm che khuất báo hiệu đường bộ."},
+                  "source_proofs": [proof]}
+        service.public_catalog = [(selected, detail)]
+        hits = [{"record_id": "fixture", "rank": 1}]
+        with patch.object(service, "ensure"), patch.object(service, "rank", return_value={
+            "results": hits, "timings_ms": {},
+        }):
+            response = service.search("hybrid", "Che khuất biển báo có được không?", 3, guided=True)
+        self.assertEqual(response["results"], hits)
+        self.assertEqual(response["answer_status"], "direct")
+        self.assertTrue(response["answer"]["outside_top_k"])
+        self.assertIsNone(response["answer"]["original_rank"])
+        self.assertEqual(response["answer"]["source_proofs"], [proof])
+
     def test_gazette_pdf_is_inline_and_bound_to_source(self):
         from hashlib import sha256
 

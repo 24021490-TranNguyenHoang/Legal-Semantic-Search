@@ -121,7 +121,9 @@ def create_app(service_factory=Service):
     def search(payload: SearchRequest, request: Request):
         normalized, decision, message = classify(payload.query)
         if decision != "search":
-            return {"mode":payload.mode,"state":decision,"message":message,"results":[]}
+            return {"mode": payload.mode, "state": decision, "message": message, "results": [],
+                    "answer": None, "answer_message": message,
+                    "answer_status": "clarify" if decision in {"clarify", "empty"} else "not_found"}
         deadline = request.state.started + SEARCH_TIMEOUT_S
         try:
             args = (payload.mode, normalized, payload.top_k)
